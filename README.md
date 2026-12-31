@@ -10,8 +10,8 @@ HelpMate AI is a voice-first personal assistant with a React dashboard and a rea
 
 ```mermaid
 flowchart LR
-    Browser[React · Vite · TypeScript dashboard]
-    API[FastAPI REST APIs<br/>Authentication · authorization]
+    Browser[React, Vite, TypeScript dashboard]
+    API[FastAPI REST APIs<br/>Authentication and authorization]
     Runner[Pipecat runner<br/>WebSocket transport]
     STT[Groq Whisper STT]
     LLM[OpenRouter LLM]
