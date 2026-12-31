@@ -14,8 +14,8 @@ DATA_DIR = PROJECT_DIR / "data"
 
 
 def load_local_environment() -> None:
-    """Load environment variables directly from the .env file."""
-    load_dotenv(PROJECT_DIR / ".env", override=True)
+    """Load local defaults without replacing process-provided configuration."""
+    load_dotenv(PROJECT_DIR / ".env", override=False)
 
 def configure_windows_console() -> None:
     """Keep Pipecat's Unicode runner output working in older Windows consoles."""
