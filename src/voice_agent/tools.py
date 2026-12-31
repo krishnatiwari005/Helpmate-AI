@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Awaitable, Callable, Sequence
+from types import TracebackType
 from typing import Any
 
 import httpx
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import FunctionCallParams
 
 from .knowledge_base import search_knowledge_base
@@ -63,12 +66,13 @@ class HelpMateApiError(Exception):
 
 
 _API_TIMEOUT = httpx.Timeout(connect=3.0, read=12.0, write=8.0, pool=3.0)
-_api_client: httpx.AsyncClient | None = None
-_active_api_sessions = 0
-_api_session_token: str | None = None
 
 
-def _create_api_client(session_token: str | None = None) -> httpx.AsyncClient:
+def _create_api_client(
+    session_token: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> httpx.AsyncClient:
     token = os.getenv("HELPMATE_SERVICE_TOKEN", "").strip()
     if not token:
         raise HelpMateApiError("FastAPI service authentication is not configured.")
@@ -101,48 +105,88 @@ def _create_api_client(session_token: str | None = None) -> httpx.AsyncClient:
             timeout=_API_TIMEOUT,
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             follow_redirects=False,
+            transport=transport,
         )
     except (ValueError, httpx.InvalidURL) as exc:
         raise HelpMateApiError("HELPMATE_API_BASE_URL is invalid.") from exc
 
 
-def _get_api_client(session_token: str | None = None) -> httpx.AsyncClient:
-    global _api_client
-    if _api_client is None or _api_client.is_closed:
-        _api_client = _create_api_client(session_token)
-    return _api_client
+class HelpMateApiSession:
+    """Own the authenticated HTTP client for one Pipecat bot session."""
+
+    def __init__(
+        self,
+        session_token: str,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        normalized_token = session_token.strip()
+        if not normalized_token:
+            raise HelpMateApiError("A valid authenticated voice session is required.")
+        self._client = _create_api_client(normalized_token, transport=transport)
+
+    @property
+    def is_closed(self) -> bool:
+        return self._client.is_closed
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+        query_params: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        if self._client.is_closed:
+            raise HelpMateApiError("This HelpMate voice session is closed.")
+        return await self._client.request(
+            method,
+            path,
+            json=json,
+            params=query_params,
+        )
+
+    async def aclose(self) -> None:
+        if not self._client.is_closed:
+            await self._client.aclose()
+
+    async def __aenter__(self) -> HelpMateApiSession:
+        return self
+
+    async def __aexit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_value: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        del _exc_type, _exc_value, _traceback
+        await self.aclose()
 
 
-async def acquire_api_client(session_token: str | None = None) -> None:
-    """Keep the reusable client alive while one or more bot sessions are active."""
-    global _active_api_sessions, _api_client, _api_session_token
-    new_session_token = (session_token or "").strip() or None
-    if (
-        _api_client is not None
-        and not _api_client.is_closed
-        and _api_session_token != new_session_token
-    ):
-        await _api_client.aclose()
-        _api_client = None
-    _api_session_token = new_session_token
-    _get_api_client(new_session_token)
-    _active_api_sessions += 1
+ToolHandler = Callable[..., Awaitable[Any]]
 
 
-async def release_api_client() -> None:
-    """Close the shared HTTP client after the last bot session has ended."""
-    global _active_api_sessions, _api_client, _api_session_token
-    if _active_api_sessions == 0:
-        return
-    _active_api_sessions -= 1
-    if _active_api_sessions == 0 and _api_client is not None:
-        client = _api_client
-        _api_client = None
-        _api_session_token = None
-        await client.aclose()
+class HelpMateSessionContext(LLMContext):
+    """Attach one authenticated API session to its owning Pipecat context."""
+
+    def __init__(
+        self,
+        api_session: HelpMateApiSession,
+        tools: Sequence[ToolHandler],
+    ) -> None:
+        super().__init__(tools=list(tools))
+        self.api_session = api_session
+
+
+def _api_session_from_params(params: FunctionCallParams) -> HelpMateApiSession:
+    context = params.context
+    if not isinstance(context, HelpMateSessionContext):
+        raise HelpMateApiError("HelpMate voice-session context is unavailable.")
+    return context.api_session
 
 
 async def _request_api(
+    api_session: HelpMateApiSession,
     method: str,
     path: str,
     *,
@@ -150,11 +194,11 @@ async def _request_api(
     query_params: dict[str, str] | None = None,
 ) -> Any:
     try:
-        response = await _get_api_client().request(
+        response = await api_session.request(
             method,
             path,
             json=json,
-            params=query_params,
+            query_params=query_params,
         )
     except httpx.TimeoutException as exc:
         raise HelpMateApiError("FastAPI request timed out. Please try again.") from exc
@@ -188,7 +232,13 @@ async def _call_api_tool(
     query_params: dict[str, str] | None = None,
 ) -> Any | None:
     try:
-        return await _request_api(method, path, json=json, query_params=query_params)
+        return await _request_api(
+            _api_session_from_params(params),
+            method,
+            path,
+            json=json,
+            query_params=query_params,
+        )
     except HelpMateApiError as exc:
         await params.result_callback(
             {**failure_result, "success": False, "error": str(exc)}
@@ -196,9 +246,11 @@ async def _call_api_tool(
         return None
 
 
-async def verify_voice_session() -> dict[str, Any]:
+async def verify_voice_session(
+    api_session: HelpMateApiSession,
+) -> dict[str, Any]:
     """Verify that the Pipecat session is bound to an authenticated local user."""
-    return await _request_api("GET", "/internal/voice/session/verify")
+    return await _request_api(api_session, "GET", "/internal/voice/session/verify")
 
 
 async def search_helpmate_knowledge_base(params: FunctionCallParams, query: str):

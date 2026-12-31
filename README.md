@@ -105,7 +105,8 @@ python main.py api
 Start the API before the voice agent. The API owns all task, reminder, note, and
 activity-history database operations. Pipecat tool calls use
 `HELPMATE_API_BASE_URL` (default `http://127.0.0.1:8000`) and require
-`HELPMATE_SERVICE_TOKEN`.
+`HELPMATE_SERVICE_TOKEN`. Each Pipecat bot session owns its authenticated HTTP
+client, which is closed when that session's pipeline exits.
 
 Dashboard:
 

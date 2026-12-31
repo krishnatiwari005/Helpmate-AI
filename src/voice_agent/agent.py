@@ -6,7 +6,6 @@ from datetime import datetime
 from urllib.parse import parse_qs
 
 from pipecat.frames.frames import TTSSpeakFrame
-from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.transports.base_transport import BaseTransport
@@ -24,8 +23,8 @@ from .pipeline import (
 from .tools import (
     HELPMATE_SYSTEM_PROMPT,
     HELPMATE_TOOLS,
-    acquire_api_client,
-    release_api_client,
+    HelpMateApiSession,
+    HelpMateSessionContext,
     verify_voice_session,
     HelpMateApiError,
 )
@@ -58,60 +57,58 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         )
     session_token = session_token.strip()
 
-    await acquire_api_client(session_token)
     try:
-        await verify_voice_session()
-        stt = create_groq_stt()
-        current_date = datetime.now().astimezone().date().isoformat()
-        llm = create_openrouter_llm(
-            HELPMATE_SYSTEM_PROMPT.replace("{current_date}", current_date)
-        )
-        tts = create_groq_tts()
+        async with HelpMateApiSession(session_token) as api_session:
+            await verify_voice_session(api_session)
+            stt = create_groq_stt()
+            current_date = datetime.now().astimezone().date().isoformat()
+            llm = create_openrouter_llm(
+                HELPMATE_SYSTEM_PROMPT.replace("{current_date}", current_date)
+            )
+            tts = create_groq_tts()
 
-        @llm.event_handler("on_function_calls_started")
-        async def on_function_calls_started(service, function_calls):
-            await tts.queue_frame(
-                TTSSpeakFrame("One moment while I check that.", append_to_context=False)
+            @llm.event_handler("on_function_calls_started")
+            async def on_function_calls_started(service, function_calls):
+                await tts.queue_frame(
+                    TTSSpeakFrame("One moment while I check that.", append_to_context=False)
+                )
+
+            context = HelpMateSessionContext(api_session, HELPMATE_TOOLS)
+
+            user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+                context,
+                user_params=make_user_turn_params(interruptions=True),
+            )
+            moss_retrieval = await make_moss_retrieval_processor()
+
+            processors = [
+                transport.input(),
+                stt,
+                user_aggregator,
+            ]
+
+            if moss_retrieval is not None:
+                processors.append(moss_retrieval)
+
+            processors.extend(
+                [
+                    llm,
+                    tts,
+                    transport.output(),
+                    assistant_aggregator,
+                    MetricsPrinter(),
+                ]
             )
 
-        context = LLMContext(tools=HELPMATE_TOOLS)
-
-        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-            context,
-            user_params=make_user_turn_params(interruptions=True),
-        )
-        moss_retrieval = await make_moss_retrieval_processor()
-
-        processors = [
-            transport.input(),
-            stt,
-            user_aggregator,
-        ]
-
-        if moss_retrieval is not None:
-            processors.append(moss_retrieval)
-
-        processors.extend(
-            [
-                llm,
-                tts,
-                transport.output(),
-                assistant_aggregator,
-                MetricsPrinter(),
-            ]
-        )
-
-        await run_pipeline(
-            transport,
-            runner_args,
-            processors,
-            context=context,
-            metrics=True,
-        )
+            await run_pipeline(
+                transport,
+                runner_args,
+                processors,
+                context=context,
+                metrics=True,
+            )
     except HelpMateApiError as exc:
         raise RuntimeError(str(exc)) from exc
-    finally:
-        await release_api_client()
 
 
 async def bot(runner_args: RunnerArguments):
