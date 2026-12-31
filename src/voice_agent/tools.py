@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable, Sequence
 from types import TracebackType
@@ -64,8 +65,14 @@ use its start time. Do not ask for an explicit date when the relative date is cl
 class HelpMateApiError(Exception):
     """A safe, user-facing error from the FastAPI service."""
 
+    def __init__(self, message: str, *, category: str = "api_error") -> None:
+        super().__init__(message)
+        self.category = category
+
 
 _API_TIMEOUT = httpx.Timeout(connect=3.0, read=12.0, write=8.0, pool=3.0)
+_VOICE_SESSION_BIND_WAIT_SECONDS = 10.0
+_VOICE_SESSION_BIND_RETRY_SECONDS = 0.2
 
 
 def _create_api_client(
@@ -201,25 +208,62 @@ async def _request_api(
             query_params=query_params,
         )
     except httpx.TimeoutException as exc:
-        raise HelpMateApiError("FastAPI request timed out. Please try again.") from exc
+        raise HelpMateApiError(
+            "FastAPI request timed out. Please try again.", category="fastapi_timeout"
+        ) from exc
+    except httpx.ConnectError as exc:
+        raise HelpMateApiError(
+            "FastAPI is unavailable because a connection could not be established. "
+            "Check HELPMATE_API_BASE_URL and confirm "
+            "the API server is running.",
+            category="fastapi_connect_error",
+        ) from exc
     except (httpx.RequestError, httpx.InvalidURL) as exc:
-        raise HelpMateApiError("FastAPI is unavailable. Please try again later.") from exc
+        raise HelpMateApiError(
+            "FastAPI is unavailable. Please try again later.",
+            category="fastapi_request_error",
+        ) from exc
 
     if not response.is_success:
-        if response.status_code in {401, 403}:
+        detail = None
+        try:
+            payload = response.json()
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+        except ValueError:
+            pass
+
+        if detail == "Invalid internal service credentials.":
             message = "FastAPI rejected internal service authentication."
+            category = "service_auth_rejected"
+        elif detail == "Internal service authentication is not configured.":
+            message = "FastAPI internal service authentication is not configured."
+            category = "service_auth_not_configured"
+        elif detail == "Voice session credentials have expired.":
+            message = "The HelpMate voice session has expired. Start a new session."
+            category = "voice_session_expired"
+        elif detail == "Valid voice session credentials are required.":
+            message = "FastAPI has not accepted this voice session yet."
+            category = "voice_session_not_ready"
+        elif response.status_code in {401, 403}:
+            message = "FastAPI rejected internal authentication."
+            category = "internal_auth_rejected"
         elif response.status_code == 404:
             message = "The requested record was not found."
+            category = "not_found"
         elif response.status_code in {400, 422}:
             message = f"FastAPI rejected the requested data (HTTP {response.status_code})."
+            category = "request_rejected"
         else:
             message = f"FastAPI could not complete the request (HTTP {response.status_code})."
-        raise HelpMateApiError(message)
+            category = "api_http_error"
+        raise HelpMateApiError(message, category=category)
 
     try:
         return response.json()
     except ValueError as exc:
-        raise HelpMateApiError("FastAPI returned an invalid response.") from exc
+        raise HelpMateApiError(
+            "FastAPI returned an invalid response.", category="invalid_api_response"
+        ) from exc
 
 
 async def _call_api_tool(
@@ -249,8 +293,18 @@ async def _call_api_tool(
 async def verify_voice_session(
     api_session: HelpMateApiSession,
 ) -> dict[str, Any]:
-    """Verify that the Pipecat session is bound to an authenticated local user."""
-    return await _request_api(api_session, "GET", "/internal/voice/session/verify")
+    """Verify session binding, tolerating Pipecat /start-to-bind scheduling."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _VOICE_SESSION_BIND_WAIT_SECONDS
+    while True:
+        try:
+            return await _request_api(
+                api_session, "GET", "/internal/voice/session/verify"
+            )
+        except HelpMateApiError as exc:
+            if exc.category != "voice_session_not_ready" or loop.time() >= deadline:
+                raise
+            await asyncio.sleep(_VOICE_SESSION_BIND_RETRY_SECONDS)
 
 
 async def search_helpmate_knowledge_base(params: FunctionCallParams, query: str):

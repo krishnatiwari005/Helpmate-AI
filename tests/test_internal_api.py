@@ -129,6 +129,78 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 401)
         self.assertNotIn("test-service-token", response.text)
 
+    async def test_pipecat_session_verification_reaches_internal_endpoint(self) -> None:
+        result = await tools.verify_voice_session(self.api_session)
+
+        self.assertTrue(result["verified"])
+
+    async def test_pipecat_session_verification_retries_runner_token_bind_race(self) -> None:
+        request_count = 0
+
+        async def delayed_bind(request: httpx.Request) -> httpx.Response:
+            nonlocal request_count
+            request_count += 1
+            if request_count == 1:
+                return httpx.Response(
+                    401,
+                    json={"detail": "Valid voice session credentials are required."},
+                    request=request,
+                )
+            return httpx.Response(200, json={"verified": True, "user_id": 101}, request=request)
+
+        session = tools.HelpMateApiSession(
+            "test-session-credential",
+            transport=httpx.MockTransport(delayed_bind),
+        )
+        try:
+            result = await tools.verify_voice_session(session)
+            self.assertTrue(result["verified"])
+            self.assertEqual(request_count, 2)
+        finally:
+            await session.aclose()
+
+    async def test_service_token_rejection_is_not_retried_as_bind_race(self) -> None:
+        request_count = 0
+
+        async def rejected_service(request: httpx.Request) -> httpx.Response:
+            nonlocal request_count
+            request_count += 1
+            return httpx.Response(
+                401,
+                json={"detail": "Invalid internal service credentials."},
+                request=request,
+            )
+
+        session = tools.HelpMateApiSession(
+            "test-session-credential",
+            transport=httpx.MockTransport(rejected_service),
+        )
+        try:
+            with self.assertRaises(tools.HelpMateApiError) as raised:
+                await tools.verify_voice_session(session)
+            self.assertEqual(raised.exception.category, "service_auth_rejected")
+            self.assertEqual(request_count, 1)
+        finally:
+            await session.aclose()
+
+    async def test_connect_error_is_actionable_and_does_not_echo_transport_details(self) -> None:
+        async def unavailable(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("private-host-detail-and-token", request=request)
+
+        session = tools.HelpMateApiSession(
+            "test-session-credential",
+            transport=httpx.MockTransport(unavailable),
+        )
+        try:
+            with self.assertRaises(tools.HelpMateApiError) as raised:
+                await tools.verify_voice_session(session)
+            self.assertIn("Check HELPMATE_API_BASE_URL", str(raised.exception))
+            self.assertIn("API server is running", str(raised.exception))
+            self.assertNotIn("private-host-detail", str(raised.exception))
+            self.assertNotIn("test-session-credential", str(raised.exception))
+        finally:
+            await session.aclose()
+
     async def test_service_token_is_not_sent_over_remote_http(self) -> None:
         with patch.dict(
             os.environ,

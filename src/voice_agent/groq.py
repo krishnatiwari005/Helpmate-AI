@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import textwrap
 import wave
 from collections.abc import AsyncGenerator
+from datetime import date
 
 from loguru import logger
 from openai import APIError, AsyncOpenAI
@@ -25,6 +27,81 @@ GROQ_TTS_VOICE = "austin"
 ORPHEUS_SAMPLE_RATE = 24_000
 ORPHEUS_MAX_INPUT_CHARS = 200
 ORPHEUS_AUDIO_CHUNK_SIZE = 8_192
+
+_ISO_DATE = re.compile(
+    r"(?<![\w/.-])(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"(?![\w/-]|[ T]\d)"
+)
+_YEAR_FIRST_SLASH_DATE = re.compile(
+    r"(?<![\w/.-])(?P<year>\d{4})/(?P<month>\d{1,2})/(?P<day>\d{1,2})"
+    r"(?![\w/-]|[ T]\d)"
+)
+_SLASH_DATE = re.compile(
+    r"(?<![\w/.-])(?P<month>\d{1,2})/(?P<day>\d{1,2})/(?P<year>\d{4})"
+    r"(?![\w/-]|[ T]\d)"
+)
+_MONTH_NAMES = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_ORDINALS = (
+    "first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+    "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth",
+    "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth",
+    "nineteenth", "twentieth", "twenty-first", "twenty-second", "twenty-third",
+    "twenty-fourth", "twenty-fifth", "twenty-sixth", "twenty-seventh",
+    "twenty-eighth", "twenty-ninth", "thirtieth", "thirty-first",
+)
+
+
+def _spoken_year(year: int) -> str:
+    """Speak common calendar years naturally without a number-word dependency."""
+    if 2000 <= year <= 2009:
+        remainder = year % 100
+        if remainder == 0:
+            return "two thousand"
+        return f"two thousand {_spoken_two_digit(remainder)}"
+    if 1000 <= year <= 2999:
+        century, remainder = divmod(year, 100)
+        if remainder:
+            return f"{_spoken_two_digit(century)} {_spoken_two_digit(remainder)}"
+        return f"{_spoken_two_digit(century)} hundred"
+    return str(year)
+
+
+def _spoken_two_digit(number: int) -> str:
+    ones = (
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    )
+    teens = (
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen",
+    )
+    tens = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+    if number < 10:
+        return ones[number]
+    if number < 20:
+        return teens[number - 10]
+    decade, remainder = divmod(number, 10)
+    return tens[decade] if remainder == 0 else f"{tens[decade]}-{ones[remainder]}"
+
+
+def format_dates_for_speech(text: str) -> str:
+    """Expand standalone calendar dates for TTS while leaving display text intact."""
+
+    def replace(match: re.Match[str]) -> str:
+        year = int(match.group("year"))
+        month = int(match.group("month"))
+        day = int(match.group("day"))
+        try:
+            date(year, month, day)
+        except ValueError:
+            return match.group(0)
+        return f"{_MONTH_NAMES[month - 1]} {_ORDINALS[day - 1]}, {_spoken_year(year)}"
+
+    text = _ISO_DATE.sub(replace, text)
+    text = _YEAR_FIRST_SLASH_DATE.sub(replace, text)
+    return _SLASH_DATE.sub(replace, text)
 
 load_local_environment()
 
@@ -105,9 +182,10 @@ class GroqOrpheusTTSService(TTSService):
             return
 
         await self.start_tts_usage_metrics(text)
+        speech_text = format_dates_for_speech(text)
         first_audio_chunk = True
         try:
-            for request_text in _split_orpheus_text(text):
+            for request_text in _split_orpheus_text(speech_text):
                 wav_data = bytearray()
                 async with self._client.audio.speech.with_streaming_response.create(
                     model=self._model,

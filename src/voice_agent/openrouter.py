@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.utils.log_config import reset_llm_context_log_mode
 
 from .config import load_local_environment
 
@@ -26,6 +27,9 @@ def create_openrouter_llm(
     system_instruction: str | None = None,
 ) -> OpenAILLMService:
     """Create an OpenRouter chat service using the free-model router by default."""
+    # Prevent Pipecat DEBUG logs from emitting complete private prompt context.
+    os.environ["PIPECAT_LOG_LLM_CONTEXT"] = "off"
+    reset_llm_context_log_mode()
     model = os.getenv("OPENROUTER_LLM_MODEL", OPENROUTER_LLM_MODEL).strip()
     if not model:
         raise RuntimeError("OPENROUTER_LLM_MODEL must not be empty.")
