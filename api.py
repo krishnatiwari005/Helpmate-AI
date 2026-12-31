@@ -1,4 +1,4 @@
-"""Small FastAPI service for the HelpMate dashboard."""
+"""FastAPI application for HelpMate dashboard, authentication, and internal tools."""
 
 from __future__ import annotations
 
@@ -7,11 +7,35 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+import jwt
+from fastapi import (
+    APIRouter,
+    Cookie,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Response,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
+from src.voice_agent.auth import (
+    AuthResult,
+    LoginInput,
+    REFRESH_COOKIE_NAME,
+    RegisterInput,
+    VoiceSessionResult,
+    CurrentUser,
+    issue_voice_session,
+    login_user,
+    register_user,
+    revoke_refresh_token,
+    rotate_refresh_token,
+    verify_voice_session,
+)
 from src.voice_agent.config import load_local_environment
 from src.voice_agent.database import _connect
 from src.voice_agent.history import add_history, list_history
@@ -19,10 +43,18 @@ from src.voice_agent.knowledge_base import search_knowledge_base
 
 load_local_environment()
 
-app = FastAPI(title="HelpMate AI", version="1.0")
+
+def _configured_origins() -> list[str]:
+    configured = os.getenv("HELPMATE_FRONTEND_ORIGINS", "").strip()
+    if configured:
+        return [origin.strip().rstrip("/") for origin in configured.split(",") if origin.strip()]
+    return ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
+app = FastAPI(title="HelpMate AI", version="2.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_configured_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -61,7 +93,6 @@ class ChatInput(BaseModel):
 def _normalize_due_date(value: str | None) -> str | None:
     if value is None or not value.strip():
         return None
-
     normalized = value.strip().casefold()
     relative_days = {
         "today": 0,
@@ -72,7 +103,6 @@ def _normalize_due_date(value: str | None) -> str | None:
     if normalized in relative_days:
         target = datetime.now().astimezone().date() + timedelta(days=relative_days[normalized])
         return target.isoformat()
-
     try:
         return datetime.strptime(normalized, "%Y-%m-%d").date().isoformat()
     except ValueError as exc:
@@ -115,25 +145,84 @@ def _normalize_reminder_datetime(value: str) -> str:
     raise HTTPException(400, "remind_at must be ISO date-time or a relative date followed by a time.")
 
 
-def require_service_token(authorization: str | None = Header(default=None)) -> None:
-    expected = os.getenv("HELPMATE_SERVICE_TOKEN", "").strip()
-    if not expected:
-        raise HTTPException(503, "Internal service authentication is not configured.")
-
-    scheme, separator, supplied = (authorization or "").partition(" ")
-    if (
-        not separator
-        or scheme.casefold() != "bearer"
-        or not secrets.compare_digest(supplied.strip(), expected)
-    ):
-        raise HTTPException(401, "Invalid internal service credentials.")
+def _cookie_secure() -> bool:
+    return os.getenv("HELPMATE_COOKIE_SECURE", "false").strip().casefold() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 
-internal_router = APIRouter(
-    prefix="/internal",
-    dependencies=[Depends(require_service_token)],
-    include_in_schema=False,
-)
+def _set_refresh_cookie(
+    response: Response,
+    refresh_token: str,
+) -> None:
+    response.set_cookie(
+        key=REFRESH_COOKIE_NAME,
+        value=refresh_token,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite="lax",
+        max_age=int(os.getenv("HELPMATE_REFRESH_TOKEN_COOKIE_MAX_AGE", str(7 * 24 * 60 * 60))),
+        path="/api/auth",
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite="lax",
+        path="/api/auth",
+    )
+
+
+@app.post("/api/auth/register", status_code=201)
+def auth_register(payload: RegisterInput, response: Response):
+    result, refresh_token, _ = register_user(payload)
+    _set_refresh_cookie(response, refresh_token)
+    return result
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginInput, response: Response):
+    result, refresh_token, _ = login_user(payload)
+    _set_refresh_cookie(response, refresh_token)
+    return result
+
+
+@app.post("/api/auth/refresh")
+def auth_refresh(
+    response: Response,
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
+):
+    if not refresh_token:
+        raise HTTPException(401, "Refresh session is required.")
+    result, new_refresh_token, _ = rotate_refresh_token(refresh_token)
+    _set_refresh_cookie(response, new_refresh_token)
+    return result
+
+
+@app.post("/api/auth/logout")
+def auth_logout(
+    response: Response,
+    refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
+):
+    if refresh_token:
+        revoke_refresh_token(refresh_token)
+    _clear_refresh_cookie(response)
+    return {"logged_out": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(user: CurrentUser):
+    return user
+
+
+@app.post("/api/voice/session")
+def create_voice_session(user: CurrentUser) -> VoiceSessionResult:
+    return issue_voice_session(user.id)
 
 
 @app.get("/api/health")
@@ -143,20 +232,20 @@ def health():
 
 @app.get("/api/tasks")
 def get_tasks(
+    user: CurrentUser,
     status: Literal["pending", "completed", "all"] = "all",
     due_date: str | None = None,
 ):
     query = "SELECT id, title, due_date, status, created_at, updated_at FROM tasks"
-    clauses: list[str] = []
-    values: tuple[object, ...] = ()
+    clauses = ["user_id = ?"]
+    values: tuple[object, ...] = (user.id,)
     if status != "all":
         clauses.append("status = ?")
         values += (status,)
     if due_date:
         clauses.append("due_date = ?")
         values += (_normalize_due_date(due_date),)
-    if clauses:
-        query += " WHERE " + " AND ".join(clauses)
+    query += " WHERE " + " AND ".join(clauses)
     query += " ORDER BY COALESCE(due_date, '9999-12-31'), id"
     with _connect() as connection:
         rows = connection.execute(query, values).fetchall()
@@ -164,7 +253,7 @@ def get_tasks(
 
 
 @app.post("/api/tasks", status_code=201)
-def create_task(payload: TaskInput):
+def create_task(payload: TaskInput, user: CurrentUser):
     title = payload.title.strip()
     if not title:
         raise HTTPException(400, "Task title is required.")
@@ -172,18 +261,19 @@ def create_task(payload: TaskInput):
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     with _connect() as connection:
         cursor = connection.execute(
-            "INSERT INTO tasks (title, due_date, status, created_at, updated_at) VALUES (?, ?, 'pending', ?, ?)",
-            (title, due_date, now, now),
+            "INSERT INTO tasks "
+            "(title, due_date, status, created_at, updated_at, user_id) "
+            "VALUES (?, ?, 'pending', ?, ?, ?)",
+            (title, due_date, now, now, user.id),
         )
-    add_history("task", f"Created task: {title}")
+    add_history(user.id, "task", f"Created task: {title}")
     return {"id": cursor.lastrowid, "title": title, "due_date": due_date, "status": "pending"}
 
 
 @app.patch("/api/tasks/{task_id}")
-def update_task(task_id: int, payload: TaskUpdateInput):
+def update_task(task_id: int, payload: TaskUpdateInput, user: CurrentUser):
     fields: list[str] = []
     values: list[object] = []
-
     if "title" in payload.model_fields_set:
         title = (payload.title or "").strip()
         if not title:
@@ -195,57 +285,62 @@ def update_task(task_id: int, payload: TaskUpdateInput):
         values.append(_normalize_due_date(payload.due_date))
     if not fields:
         raise HTTPException(400, "Provide a title or due date.")
-
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     fields.append("updated_at = ?")
-    values.extend([now, task_id])
+    values.extend([now, task_id, user.id])
     with _connect() as connection:
         cursor = connection.execute(
-            f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?",
+            f"UPDATE tasks SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
             values,
         )
         if cursor.rowcount == 0:
             raise HTTPException(404, "Task not found.")
         row = connection.execute(
-            "SELECT title, due_date FROM tasks WHERE id = ?",
-            (task_id,),
+            "SELECT title, due_date FROM tasks WHERE id = ? AND user_id = ?",
+            (task_id, user.id),
         ).fetchone()
-    title = row["title"]
-    add_history("task", f"Updated task: {title}")
-    return {"id": task_id, "title": title, "due_date": row["due_date"]}
+    add_history(user.id, "task", f"Updated task: {row['title']}")
+    return {"id": task_id, "title": row["title"], "due_date": row["due_date"]}
 
 
 @app.post("/api/tasks/{task_id}/complete")
-def complete_task(task_id: int):
+def complete_task(task_id: int, user: CurrentUser):
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     with _connect() as connection:
         cursor = connection.execute(
-            "UPDATE tasks SET status = 'completed', updated_at = ? WHERE id = ?",
-            (now, task_id),
+            "UPDATE tasks SET status = 'completed', updated_at = ? "
+            "WHERE id = ? AND user_id = ?",
+            (now, task_id, user.id),
         )
     if cursor.rowcount == 0:
         raise HTTPException(404, "Task not found.")
-    add_history("task", "Completed a task", f"Task ID {task_id}")
+    add_history(user.id, "task", "Completed a task", f"Task ID {task_id}")
     return {"id": task_id, "status": "completed"}
 
 
 @app.delete("/api/tasks/{task_id}")
-def delete_task(task_id: int):
+def delete_task(task_id: int, user: CurrentUser):
     with _connect() as connection:
-        cursor = connection.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        cursor = connection.execute(
+            "DELETE FROM tasks WHERE id = ? AND user_id = ?",
+            (task_id, user.id),
+        )
     if cursor.rowcount == 0:
         raise HTTPException(404, "Task not found.")
-    add_history("task", "Deleted a task", f"Task ID {task_id}")
+    add_history(user.id, "task", "Deleted a task", f"Task ID {task_id}")
     return {"deleted": True}
 
 
 @app.get("/api/reminders")
-def get_reminders(status: Literal["pending", "completed", "all"] = "pending"):
-    query = "SELECT id, title, remind_at, status, created_at FROM reminders"
-    values: tuple[object, ...] = ()
+def get_reminders(
+    user: CurrentUser,
+    status: Literal["pending", "completed", "all"] = "pending",
+):
+    query = "SELECT id, title, remind_at, status, created_at FROM reminders WHERE user_id = ?"
+    values: tuple[object, ...] = (user.id,)
     if status != "all":
-        query += " WHERE status = ?"
-        values = (status,)
+        query += " AND status = ?"
+        values += (status,)
     query += " ORDER BY remind_at, id"
     with _connect() as connection:
         rows = connection.execute(query, values).fetchall()
@@ -253,7 +348,7 @@ def get_reminders(status: Literal["pending", "completed", "all"] = "pending"):
 
 
 @app.post("/api/reminders", status_code=201)
-def create_reminder(payload: ReminderInput):
+def create_reminder(payload: ReminderInput, user: CurrentUser):
     title = payload.title.strip()
     if not title:
         raise HTTPException(400, "Reminder title is required.")
@@ -261,18 +356,19 @@ def create_reminder(payload: ReminderInput):
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     with _connect() as connection:
         cursor = connection.execute(
-            "INSERT INTO reminders (title, remind_at, status, created_at) VALUES (?, ?, 'pending', ?)",
-            (title, remind_at, now),
+            "INSERT INTO reminders "
+            "(title, remind_at, status, created_at, user_id) "
+            "VALUES (?, ?, 'pending', ?, ?)",
+            (title, remind_at, now, user.id),
         )
-    add_history("reminder", f"Created reminder: {title}")
+    add_history(user.id, "reminder", f"Created reminder: {title}")
     return {"id": cursor.lastrowid, "title": title, "remind_at": remind_at, "status": "pending"}
 
 
 @app.patch("/api/reminders/{reminder_id}")
-def update_reminder(reminder_id: int, payload: ReminderUpdateInput):
+def update_reminder(reminder_id: int, payload: ReminderUpdateInput, user: CurrentUser):
     fields: list[str] = []
     values: list[object] = []
-
     if "title" in payload.model_fields_set:
         title = (payload.title or "").strip()
         if not title:
@@ -286,54 +382,57 @@ def update_reminder(reminder_id: int, payload: ReminderUpdateInput):
         values.append(_normalize_reminder_datetime(payload.remind_at))
     if not fields:
         raise HTTPException(400, "Provide a title or reminder time.")
-
-    values.append(reminder_id)
+    values.extend([reminder_id, user.id])
     with _connect() as connection:
         cursor = connection.execute(
-            f"UPDATE reminders SET {', '.join(fields)} WHERE id = ?",
+            f"UPDATE reminders SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
             values,
         )
         if cursor.rowcount == 0:
             raise HTTPException(404, "Reminder not found.")
         row = connection.execute(
-            "SELECT id, title, remind_at, status FROM reminders WHERE id = ?",
-            (reminder_id,),
+            "SELECT id, title, remind_at, status FROM reminders "
+            "WHERE id = ? AND user_id = ?",
+            (reminder_id, user.id),
         ).fetchone()
-    add_history("reminder", f"Updated reminder: {row['title']}", f"Reminder ID {reminder_id}")
+    add_history(user.id, "reminder", f"Updated reminder: {row['title']}", f"Reminder ID {reminder_id}")
     return dict(row)
 
 
 @app.post("/api/reminders/{reminder_id}/complete")
-def complete_reminder(reminder_id: int):
+def complete_reminder(reminder_id: int, user: CurrentUser):
     with _connect() as connection:
         cursor = connection.execute(
-            "UPDATE reminders SET status = 'completed' WHERE id = ?",
-            (reminder_id,),
+            "UPDATE reminders SET status = 'completed' WHERE id = ? AND user_id = ?",
+            (reminder_id, user.id),
         )
     if cursor.rowcount == 0:
         raise HTTPException(404, "Reminder not found.")
-    add_history("reminder", "Completed a reminder", f"Reminder ID {reminder_id}")
+    add_history(user.id, "reminder", "Completed a reminder", f"Reminder ID {reminder_id}")
     return {"id": reminder_id, "status": "completed"}
 
 
 @app.delete("/api/reminders/{reminder_id}")
-def delete_reminder(reminder_id: int):
+def delete_reminder(reminder_id: int, user: CurrentUser):
     with _connect() as connection:
-        cursor = connection.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+        cursor = connection.execute(
+            "DELETE FROM reminders WHERE id = ? AND user_id = ?",
+            (reminder_id, user.id),
+        )
     if cursor.rowcount == 0:
         raise HTTPException(404, "Reminder not found.")
-    add_history("reminder", "Deleted a reminder", f"Reminder ID {reminder_id}")
+    add_history(user.id, "reminder", "Deleted a reminder", f"Reminder ID {reminder_id}")
     return {"deleted": True}
 
 
 @app.get("/api/notes")
-def get_notes(q: str = Query(default="", min_length=0)):
-    sql = "SELECT id, title, content, created_at, updated_at FROM notes"
-    values: tuple[object, ...] = ()
+def get_notes(user: CurrentUser, q: str = Query(default="", min_length=0)):
+    sql = "SELECT id, title, content, created_at, updated_at FROM notes WHERE user_id = ?"
+    values: tuple[object, ...] = (user.id,)
     if q.strip():
-        sql += " WHERE title LIKE ? OR content LIKE ?"
+        sql += " AND (title LIKE ? OR content LIKE ?)"
         pattern = f"%{q.strip()}%"
-        values = (pattern, pattern)
+        values += (pattern, pattern)
     sql += " ORDER BY updated_at DESC"
     with _connect() as connection:
         rows = connection.execute(sql, values).fetchall()
@@ -341,144 +440,437 @@ def get_notes(q: str = Query(default="", min_length=0)):
 
 
 @app.post("/api/notes", status_code=201)
-def create_note(payload: NoteInput):
+def create_note(payload: NoteInput, user: CurrentUser):
     content = payload.content.strip()
     if not content:
         raise HTTPException(400, "Note content is required.")
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     with _connect() as connection:
         cursor = connection.execute(
-            "INSERT INTO notes (title, content, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (payload.title.strip() if payload.title else None, content, now, now),
+            "INSERT INTO notes "
+            "(title, content, created_at, updated_at, user_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                payload.title.strip() if payload.title else None,
+                content,
+                now,
+                now,
+                user.id,
+            ),
         )
-    add_history("note", "Saved a note")
+    add_history(user.id, "note", "Saved a note")
     return {"id": cursor.lastrowid, "title": payload.title, "content": content}
 
 
 @app.patch("/api/notes/{note_id}")
-def update_note(note_id: int, payload: NoteInput):
+def update_note(note_id: int, payload: NoteInput, user: CurrentUser):
     content = payload.content.strip()
     if not content:
         raise HTTPException(400, "Note content is required.")
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     with _connect() as connection:
         cursor = connection.execute(
-            "UPDATE notes SET title = ?, content = ?, updated_at = ? WHERE id = ?",
-            (payload.title.strip() if payload.title else None, content, now, note_id),
+            "UPDATE notes SET title = ?, content = ?, updated_at = ? "
+            "WHERE id = ? AND user_id = ?",
+            (
+                payload.title.strip() if payload.title else None,
+                content,
+                now,
+                note_id,
+                user.id,
+            ),
         )
     if cursor.rowcount == 0:
         raise HTTPException(404, "Note not found.")
-    add_history("note", "Updated a note", f"Note ID {note_id}")
+    add_history(user.id, "note", "Updated a note", f"Note ID {note_id}")
     return {"id": note_id, "title": payload.title, "content": content}
 
 
 @app.delete("/api/notes/{note_id}")
-def delete_note(note_id: int):
+def delete_note(note_id: int, user: CurrentUser):
     with _connect() as connection:
-        cursor = connection.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+        cursor = connection.execute(
+            "DELETE FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, user.id),
+        )
     if cursor.rowcount == 0:
         raise HTTPException(404, "Note not found.")
-    add_history("note", "Deleted a note", f"Note ID {note_id}")
+    add_history(user.id, "note", "Deleted a note", f"Note ID {note_id}")
     return {"deleted": True}
 
 
 @app.get("/api/history")
-def get_history(limit: int = Query(default=100, ge=1, le=500)):
-    return list_history(limit)
+def get_history(user: CurrentUser, limit: int = Query(default=100, ge=1, le=500)):
+    return list_history(user.id, limit)
 
 
 @app.delete("/api/conversation")
-def clear_conversation():
+def clear_conversation(user: CurrentUser):
     with _connect() as connection:
-        connection.execute("DELETE FROM conversation_messages")
+        connection.execute(
+            "DELETE FROM conversation_messages WHERE user_id = ?",
+            (user.id,),
+        )
     return {"cleared": True}
+
+
+def require_service_token(
+    authorization: str | None = Header(default=None),
+    x_helpmate_service_token: str | None = Header(default=None),
+) -> None:
+    expected = os.getenv("HELPMATE_SERVICE_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(503, "Internal service authentication is not configured.")
+    supplied = (x_helpmate_service_token or "").strip()
+    if not supplied:
+        scheme, separator, bearer_token = (authorization or "").partition(" ")
+        if separator and scheme.casefold() == "bearer":
+            supplied = bearer_token.strip()
+    if (
+        not supplied
+        or not secrets.compare_digest(supplied, expected)
+    ):
+        raise HTTPException(401, "Invalid internal service credentials.")
+
+
+def require_voice_scope(
+    x_helpmate_session_token: str | None = Header(default=None),
+) -> int:
+    return verify_voice_session(x_helpmate_session_token or "")
+
+
+internal_router = APIRouter(
+    prefix="/internal",
+    dependencies=[
+        Depends(require_service_token),
+        Depends(require_voice_scope),
+    ],
+    include_in_schema=False,
+)
+
+
+@internal_router.get("/voice/session/verify")
+def internal_verify_voice_session(user_id: int = Depends(require_voice_scope)):
+    return {"verified": True, "user_id": user_id}
 
 
 @internal_router.get("/tasks")
 def internal_get_tasks(
+    user_id: int = Depends(require_voice_scope),
     status: Literal["pending", "completed", "all"] = "all",
     due_date: str | None = None,
 ):
-    return get_tasks(status, due_date)
+    query = "SELECT id, title, due_date, status, created_at, updated_at FROM tasks WHERE user_id = ?"
+    values: tuple[object, ...] = (user_id,)
+    if status != "all":
+        query += " AND status = ?"
+        values += (status,)
+    if due_date:
+        query += " AND due_date = ?"
+        values += (_normalize_due_date(due_date),)
+    query += " ORDER BY COALESCE(due_date, '9999-12-31'), id"
+    with _connect() as connection:
+        rows = connection.execute(query, values).fetchall()
+    return [dict(row) for row in rows]
 
 
 @internal_router.post("/tasks", status_code=201)
-def internal_create_task(payload: TaskInput):
-    return create_task(payload)
+def internal_create_task(
+    payload: TaskInput,
+    user_id: int = Depends(require_voice_scope),
+):
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(400, "Task title is required.")
+    due_date = _normalize_due_date(payload.due_date)
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with _connect() as connection:
+        cursor = connection.execute(
+            "INSERT INTO tasks "
+            "(title, due_date, status, created_at, updated_at, user_id) "
+            "VALUES (?, ?, 'pending', ?, ?, ?)",
+            (title, due_date, now, now, user_id),
+        )
+    add_history(user_id, "task", f"Created task: {title}")
+    return {"id": cursor.lastrowid, "title": title, "due_date": due_date, "status": "pending"}
 
 
 @internal_router.patch("/tasks/{task_id}")
-def internal_update_task(task_id: int, payload: TaskUpdateInput):
-    return update_task(task_id, payload)
+def internal_update_task(
+    task_id: int,
+    payload: TaskUpdateInput,
+    user_id: int = Depends(require_voice_scope),
+):
+    fields: list[str] = []
+    values: list[object] = []
+    if "title" in payload.model_fields_set:
+        title = (payload.title or "").strip()
+        if not title:
+            raise HTTPException(400, "Task title cannot be empty.")
+        fields.append("title = ?")
+        values.append(title)
+    if "due_date" in payload.model_fields_set:
+        fields.append("due_date = ?")
+        values.append(_normalize_due_date(payload.due_date))
+    if not fields:
+        raise HTTPException(400, "Provide a title or due date.")
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    fields.append("updated_at = ?")
+    values.extend([now, task_id, user_id])
+    with _connect() as connection:
+        cursor = connection.execute(
+            f"UPDATE tasks SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
+            values,
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(404, "Task not found.")
+        row = connection.execute(
+            "SELECT title, due_date FROM tasks WHERE id = ? AND user_id = ?",
+            (task_id, user_id),
+        ).fetchone()
+    add_history(user_id, "task", f"Updated task: {row['title']}")
+    return {"id": task_id, "title": row["title"], "due_date": row["due_date"]}
 
 
 @internal_router.post("/tasks/{task_id}/complete")
-def internal_complete_task(task_id: int):
-    return complete_task(task_id)
+def internal_complete_task(
+    task_id: int,
+    user_id: int = Depends(require_voice_scope),
+):
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with _connect() as connection:
+        cursor = connection.execute(
+            "UPDATE tasks SET status = 'completed', updated_at = ? "
+            "WHERE id = ? AND user_id = ?",
+            (now, task_id, user_id),
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "Task not found.")
+    add_history(user_id, "task", "Completed a task", f"Task ID {task_id}")
+    return {"id": task_id, "status": "completed"}
 
 
 @internal_router.delete("/tasks/{task_id}")
-def internal_delete_task(task_id: int):
-    return delete_task(task_id)
+def internal_delete_task(
+    task_id: int,
+    user_id: int = Depends(require_voice_scope),
+):
+    with _connect() as connection:
+        cursor = connection.execute(
+            "DELETE FROM tasks WHERE id = ? AND user_id = ?",
+            (task_id, user_id),
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "Task not found.")
+    add_history(user_id, "task", "Deleted a task", f"Task ID {task_id}")
+    return {"deleted": True}
 
 
 @internal_router.get("/reminders")
-def internal_get_reminders(status: Literal["pending", "completed", "all"] = "pending"):
-    return get_reminders(status)
+def internal_get_reminders(
+    user_id: int = Depends(require_voice_scope),
+    status: Literal["pending", "completed", "all"] = "pending",
+):
+    query = "SELECT id, title, remind_at, status, created_at FROM reminders WHERE user_id = ?"
+    values: tuple[object, ...] = (user_id,)
+    if status != "all":
+        query += " AND status = ?"
+        values += (status,)
+    query += " ORDER BY remind_at, id"
+    with _connect() as connection:
+        rows = connection.execute(query, values).fetchall()
+    return [dict(row) for row in rows]
 
 
 @internal_router.post("/reminders", status_code=201)
-def internal_create_reminder(payload: ReminderInput):
-    return create_reminder(payload)
+def internal_create_reminder(
+    payload: ReminderInput,
+    user_id: int = Depends(require_voice_scope),
+):
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(400, "Reminder title is required.")
+    remind_at = _normalize_reminder_datetime(payload.remind_at)
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with _connect() as connection:
+        cursor = connection.execute(
+            "INSERT INTO reminders "
+            "(title, remind_at, status, created_at, user_id) "
+            "VALUES (?, ?, 'pending', ?, ?)",
+            (title, remind_at, now, user_id),
+        )
+    add_history(user_id, "reminder", f"Created reminder: {title}")
+    return {"id": cursor.lastrowid, "title": title, "remind_at": remind_at, "status": "pending"}
 
 
 @internal_router.patch("/reminders/{reminder_id}")
-def internal_update_reminder(reminder_id: int, payload: ReminderUpdateInput):
-    return update_reminder(reminder_id, payload)
+def internal_update_reminder(
+    reminder_id: int,
+    payload: ReminderUpdateInput,
+    user_id: int = Depends(require_voice_scope),
+):
+    fields: list[str] = []
+    values: list[object] = []
+    if "title" in payload.model_fields_set:
+        title = (payload.title or "").strip()
+        if not title:
+            raise HTTPException(400, "Reminder title cannot be empty.")
+        fields.append("title = ?")
+        values.append(title)
+    if "remind_at" in payload.model_fields_set:
+        if payload.remind_at is None or not payload.remind_at.strip():
+            raise HTTPException(400, "Reminder time cannot be empty.")
+        fields.append("remind_at = ?")
+        values.append(_normalize_reminder_datetime(payload.remind_at))
+    if not fields:
+        raise HTTPException(400, "Provide a title or reminder time.")
+    values.extend([reminder_id, user_id])
+    with _connect() as connection:
+        cursor = connection.execute(
+            f"UPDATE reminders SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
+            values,
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(404, "Reminder not found.")
+        row = connection.execute(
+            "SELECT id, title, remind_at, status FROM reminders "
+            "WHERE id = ? AND user_id = ?",
+            (reminder_id, user_id),
+        ).fetchone()
+    add_history(user_id, "reminder", f"Updated reminder: {row['title']}", f"Reminder ID {reminder_id}")
+    return dict(row)
 
 
 @internal_router.post("/reminders/{reminder_id}/complete")
-def internal_complete_reminder(reminder_id: int):
-    return complete_reminder(reminder_id)
+def internal_complete_reminder(
+    reminder_id: int,
+    user_id: int = Depends(require_voice_scope),
+):
+    with _connect() as connection:
+        cursor = connection.execute(
+            "UPDATE reminders SET status = 'completed' WHERE id = ? AND user_id = ?",
+            (reminder_id, user_id),
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "Reminder not found.")
+    add_history(user_id, "reminder", "Completed a reminder", f"Reminder ID {reminder_id}")
+    return {"id": reminder_id, "status": "completed"}
 
 
 @internal_router.delete("/reminders/{reminder_id}")
-def internal_delete_reminder(reminder_id: int):
-    return delete_reminder(reminder_id)
+def internal_delete_reminder(
+    reminder_id: int,
+    user_id: int = Depends(require_voice_scope),
+):
+    with _connect() as connection:
+        cursor = connection.execute(
+            "DELETE FROM reminders WHERE id = ? AND user_id = ?",
+            (reminder_id, user_id),
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "Reminder not found.")
+    add_history(user_id, "reminder", "Deleted a reminder", f"Reminder ID {reminder_id}")
+    return {"deleted": True}
 
 
 @internal_router.get("/notes")
-def internal_get_notes(q: str = Query(default="", min_length=0)):
-    return get_notes(q)
+def internal_get_notes(
+    user_id: int = Depends(require_voice_scope),
+    q: str = Query(default="", min_length=0),
+):
+    sql = "SELECT id, title, content, created_at, updated_at FROM notes WHERE user_id = ?"
+    values: tuple[object, ...] = (user_id,)
+    if q.strip():
+        sql += " AND (title LIKE ? OR content LIKE ?)"
+        pattern = f"%{q.strip()}%"
+        values += (pattern, pattern)
+    sql += " ORDER BY updated_at DESC"
+    with _connect() as connection:
+        rows = connection.execute(sql, values).fetchall()
+    return [dict(row) for row in rows]
 
 
 @internal_router.post("/notes", status_code=201)
-def internal_create_note(payload: NoteInput):
-    return create_note(payload)
+def internal_create_note(
+    payload: NoteInput,
+    user_id: int = Depends(require_voice_scope),
+):
+    content = payload.content.strip()
+    if not content:
+        raise HTTPException(400, "Note content is required.")
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with _connect() as connection:
+        cursor = connection.execute(
+            "INSERT INTO notes "
+            "(title, content, created_at, updated_at, user_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                payload.title.strip() if payload.title else None,
+                content,
+                now,
+                now,
+                user_id,
+            ),
+        )
+    add_history(user_id, "note", "Saved a note")
+    return {"id": cursor.lastrowid, "title": payload.title, "content": content}
 
 
 @internal_router.patch("/notes/{note_id}")
-def internal_update_note(note_id: int, payload: NoteInput):
-    return update_note(note_id, payload)
+def internal_update_note(
+    note_id: int,
+    payload: NoteInput,
+    user_id: int = Depends(require_voice_scope),
+):
+    content = payload.content.strip()
+    if not content:
+        raise HTTPException(400, "Note content is required.")
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    with _connect() as connection:
+        cursor = connection.execute(
+            "UPDATE notes SET title = ?, content = ?, updated_at = ? "
+            "WHERE id = ? AND user_id = ?",
+            (
+                payload.title.strip() if payload.title else None,
+                content,
+                now,
+                note_id,
+                user_id,
+            ),
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "Note not found.")
+    add_history(user_id, "note", "Updated a note", f"Note ID {note_id}")
+    return {"id": note_id, "title": payload.title, "content": content}
 
 
 @internal_router.delete("/notes/{note_id}")
-def internal_delete_note(note_id: int):
-    return delete_note(note_id)
+def internal_delete_note(
+    note_id: int,
+    user_id: int = Depends(require_voice_scope),
+):
+    with _connect() as connection:
+        cursor = connection.execute(
+            "DELETE FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, user_id),
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "Note not found.")
+    add_history(user_id, "note", "Deleted a note", f"Note ID {note_id}")
+    return {"deleted": True}
 
 
 app.include_router(internal_router)
 
 
 @app.post("/api/chat")
-async def chat(payload: ChatInput):
+async def chat(payload: ChatInput, user: CurrentUser):
     message = payload.message.strip()
     if not message:
         raise HTTPException(400, "Message is required.")
     api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     if not api_key:
-        reply = "Text chat is ready, but OPENROUTER_API_KEY is not configured."
-        return {"reply": reply, "knowledge": []}
+        return {"reply": "Text chat is ready, but OPENROUTER_API_KEY is not configured.", "knowledge": []}
     knowledge = search_knowledge_base(message)
     snippets = [item["snippet"] for item in knowledge["results"]]
     client = AsyncOpenAI(api_key=api_key, base_url="https://openrouter.ai/api/v1")

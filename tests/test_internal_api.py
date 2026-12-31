@@ -28,13 +28,39 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
             {
                 "HELPMATE_DB_PATH": str(Path(self.temp_dir.name) / "test.db"),
                 "HELPMATE_SERVICE_TOKEN": "test-service-token",
+                "HELPMATE_JWT_SECRET": "test-only-jwt-secret-long-enough",
             },
         )
         self.environment.start()
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api.app),
             base_url="http://testserver",
-            headers={"Authorization": "Bearer test-service-token"},
+        )
+        register_response = await self.client.post(
+            "/api/auth/register",
+            json={
+                "name": "Test User",
+                "email": "test@example.com",
+                "password": "ValidPassword123",
+            },
+        )
+        self.assertEqual(register_response.status_code, 201)
+        access_token = register_response.json()["access_token"]
+        session_response = await self.client.post(
+            "/api/voice/session",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        self.assertEqual(session_response.status_code, 200)
+        session_token = session_response.json()["session_token"]
+        await self.client.aclose()
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app),
+            base_url="http://testserver",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "X-Helpmate-Service-Token": "test-service-token",
+                "X-Helpmate-Session-Token": session_token,
+            },
         )
         self.previous_api_client = tools._api_client
         tools._api_client = self.client

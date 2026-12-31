@@ -60,6 +60,11 @@ HELPMATE_DB_PATH=
 HELPMATE_KNOWLEDGE_BASE_DIR=
 HELPMATE_API_BASE_URL=http://127.0.0.1:8000
 HELPMATE_SERVICE_TOKEN=
+HELPMATE_JWT_SECRET=
+HELPMATE_ACCESS_TOKEN_EXPIRE_MINUTES=15
+HELPMATE_REFRESH_TOKEN_EXPIRE_DAYS=7
+HELPMATE_COOKIE_SECURE=false
+HELPMATE_FRONTEND_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 MOSS_PROJECT_ID=
 MOSS_PROJECT_KEY=
 MOSS_INDEX_NAME=helpmate-ai-knowledge
@@ -72,10 +77,16 @@ Do not commit `.env` or `.env.local`.
 Relative `HELPMATE_DB_PATH` values are resolved from the project directory, so
 starting the backend from a different terminal location still uses the same database.
 Set the same strong `HELPMATE_SERVICE_TOKEN` for the FastAPI and Pipecat processes.
-Pipecat sends it only in the Authorization header to protected `/internal` routes.
+Pipecat sends it in the `X-Helpmate-Service-Token` header to protected `/internal`
+routes and sends the short-lived voice-session credential in
+`X-Helpmate-Session-Token`.
 Do not add this token to frontend configuration or browser code. Internal service
 calls must use HTTPS outside local development. This token is service-to-service
 authentication, not end-user authentication.
+
+Use a strong server-only `HELPMATE_JWT_SECRET`. Access tokens are held in frontend
+memory and refresh tokens are stored only as cryptographic hashes in SQLite and
+returned to the browser in an HttpOnly cookie.
 
 ## Run
 

@@ -1,0 +1,301 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import jwt
+
+import api
+from src.voice_agent.agent import extract_voice_session_token
+from types import SimpleNamespace
+
+
+class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.environment = patch.dict(
+            os.environ,
+            {
+                "HELPMATE_DB_PATH": str(Path(self.temp_dir.name) / "auth-test.db"),
+                "HELPMATE_JWT_SECRET": "test-auth-secret-that-is-long-enough",
+                "HELPMATE_SERVICE_TOKEN": "test-service-token",
+                "HELPMATE_ACCESS_TOKEN_EXPIRE_MINUTES": "15",
+                "HELPMATE_REFRESH_TOKEN_EXPIRE_DAYS": "7",
+                "HELPMATE_COOKIE_SECURE": "false",
+            },
+        )
+        self.environment.start()
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app),
+            base_url="http://testserver",
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.client.aclose()
+        self.environment.stop()
+        self.temp_dir.cleanup()
+
+    def test_extract_voice_session_token_from_plain_websocket_query(self) -> None:
+        websocket_url = SimpleNamespace(
+            query="helpmate_session_token=session-value"
+        )
+        runner_args = SimpleNamespace(
+            body=None,
+            websocket=SimpleNamespace(url=websocket_url),
+        )
+        self.assertEqual(
+            extract_voice_session_token(runner_args),
+            "session-value",
+        )
+
+    async def register(
+        self,
+        name: str,
+        email: str,
+        password: str = "ValidPassword123",
+    ) -> tuple[int, httpx.Response]:
+        response = await self.client.post(
+            "/api/auth/register",
+            json={"name": name, "email": email, "password": password},
+        )
+        return response.status_code, response
+
+    async def test_registration_login_duplicate_and_validation(self) -> None:
+        status, registration = await self.register("User A", "UserA@Example.com")
+        self.assertEqual(status, 201)
+        profile = registration.json()["user"]
+        self.assertEqual(profile["email"], "usera@example.com")
+        self.assertNotIn("password_hash", profile)
+
+        duplicate_status, duplicate = await self.register("Another", "usera@example.com")
+        self.assertEqual(duplicate_status, 409)
+        self.assertIn("email", duplicate.text.lower())
+
+        weak_status, _ = await self.register("Weak", "weak@example.com", "password")
+        self.assertEqual(weak_status, 400)
+
+        short_status, short_response = await self.register(
+            "Short",
+            "short@example.com",
+            "Ab1",
+        )
+        self.assertEqual(short_status, 400)
+        self.assertIn("at least 10 characters", short_response.text)
+
+        invalid_status, _ = await self.register("Invalid", "not-an-email")
+        self.assertEqual(invalid_status, 422)
+
+        login = await self.client.post(
+            "/api/auth/login",
+            json={"email": "USERA@example.com", "password": "ValidPassword123"},
+        )
+        self.assertEqual(login.status_code, 200)
+        wrong_login = await self.client.post(
+            "/api/auth/login",
+            json={"email": "usera@example.com", "password": "WrongPassword123"},
+        )
+        self.assertEqual(wrong_login.status_code, 401)
+
+    async def test_refresh_rotation_logout_and_invalid_access_tokens(self) -> None:
+        status, registration = await self.register("User A", "refresh@example.com")
+        self.assertEqual(status, 201)
+        first_refresh = registration.cookies["helpmate_refresh"]
+
+        invalid = await self.client.get(
+            "/api/auth/me",
+            headers={"Authorization": "Bearer definitely-invalid"},
+        )
+        self.assertEqual(invalid.status_code, 401)
+
+        expired_token = jwt.encode(
+            {
+                "sub": "1",
+                "type": "access",
+                "iat": 1,
+                "exp": 2,
+            },
+            "test-auth-secret-that-is-long-enough",
+            algorithm="HS256",
+        )
+        expired = await self.client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {expired_token}"},
+        )
+        self.assertEqual(expired.status_code, 401)
+
+        first_refresh_response = await self.client.post(
+            "/api/auth/refresh",
+            cookies={"helpmate_refresh": first_refresh},
+        )
+        self.assertEqual(first_refresh_response.status_code, 200)
+        second_refresh = first_refresh_response.cookies["helpmate_refresh"]
+
+        reused = await self.client.post(
+            "/api/auth/refresh",
+            cookies={"helpmate_refresh": first_refresh},
+        )
+        self.assertEqual(reused.status_code, 401)
+
+        logout = await self.client.post(
+            "/api/auth/logout",
+            cookies={"helpmate_refresh": second_refresh},
+        )
+        self.assertEqual(logout.status_code, 200)
+        self.assertTrue(logout.json()["logged_out"])
+
+        revoked = await self.client.post(
+            "/api/auth/refresh",
+            cookies={"helpmate_refresh": second_refresh},
+        )
+        self.assertEqual(revoked.status_code, 401)
+
+    async def test_task_reminder_note_history_and_history_isolation(self) -> None:
+        _, response_a = await self.register("User A", "a@example.com")
+        _, response_b = await self.register("User B", "b@example.com")
+        token_a = response_a.json()["access_token"]
+        token_b = response_b.json()["access_token"]
+        user_a = response_a.json()["user"]["id"]
+        user_b = response_b.json()["user"]["id"]
+        self.assertNotEqual(user_a, user_b)
+
+        task_a = await self.client.post(
+            "/api/tasks",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"title": "Private task", "due_date": None},
+        )
+        self.assertEqual(task_a.status_code, 201)
+        task_id = task_a.json()["id"]
+
+        list_b = await self.client.get(
+            "/api/tasks?status=all",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(list_b.status_code, 200)
+        self.assertEqual(list_b.json(), [])
+
+        update_b = await self.client.patch(
+            f"/api/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+            json={"title": "Stolen update"},
+        )
+        self.assertEqual(update_b.status_code, 404)
+
+        delete_b = await self.client.delete(
+            f"/api/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(delete_b.status_code, 404)
+
+        reminder_a = await self.client.post(
+            "/api/reminders",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"title": "Private reminder", "remind_at": "2027-01-01T10:00"},
+        )
+        self.assertEqual(reminder_a.status_code, 201)
+        reminder_id = reminder_a.json()["id"]
+        reminder_b = await self.client.get(
+            "/api/reminders?status=all",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(reminder_b.json(), [])
+        reminder_delete_b = await self.client.delete(
+            f"/api/reminders/{reminder_id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(reminder_delete_b.status_code, 404)
+
+        note_a = await self.client.post(
+            "/api/notes",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"title": "Private note", "content": "Only user A"},
+        )
+        self.assertEqual(note_a.status_code, 201)
+        note_id = note_a.json()["id"]
+        note_b = await self.client.get(
+            "/api/notes",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(note_b.json(), [])
+        note_update_b = await self.client.patch(
+            f"/api/notes/{note_id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+            json={"title": "Changed", "content": "Cross-user write"},
+        )
+        self.assertEqual(note_update_b.status_code, 404)
+
+        history_a = await self.client.get(
+            "/api/history",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        history_b = await self.client.get(
+            "/api/history",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertGreaterEqual(len(history_a.json()), 3)
+        self.assertEqual(history_b.json(), [])
+
+    async def test_internal_requires_service_and_voice_session(self) -> None:
+        _, response_a = await self.register("Voice User", "voice@example.com")
+        access_token = response_a.json()["access_token"]
+
+        session = await self.client.post(
+            "/api/voice/session",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        self.assertEqual(session.status_code, 200)
+        session_token = session.json()["session_token"]
+
+        without_session = await self.client.get(
+            "/internal/tasks",
+            headers={"X-Helpmate-Service-Token": "test-service-token"},
+        )
+        self.assertEqual(without_session.status_code, 401)
+
+        with_wrong_service = await self.client.get(
+            "/internal/tasks",
+            headers={
+                "X-Helpmate-Service-Token": "wrong-service-token",
+                "X-Helpmate-Session-Token": session_token,
+            },
+        )
+        self.assertEqual(with_wrong_service.status_code, 401)
+
+        verified = await self.client.get(
+            "/internal/voice/session/verify",
+            headers={
+                "X-Helpmate-Service-Token": "test-service-token",
+                "X-Helpmate-Session-Token": session_token,
+            },
+        )
+        self.assertEqual(verified.status_code, 200)
+        self.assertTrue(verified.json()["verified"])
+
+        created = await self.client.post(
+            "/internal/tasks",
+            headers={
+                "X-Helpmate-Service-Token": "test-service-token",
+                "X-Helpmate-Session-Token": session_token,
+            },
+            json={"title": "Voice task", "due_date": None},
+        )
+        self.assertEqual(created.status_code, 201)
+
+    async def test_public_personal_routes_require_access_token(self) -> None:
+        task = await self.client.get("/api/tasks")
+        reminder = await self.client.get("/api/reminders")
+        note = await self.client.get("/api/notes")
+        history = await self.client.get("/api/history")
+        me = await self.client.get("/api/auth/me")
+        self.assertEqual(task.status_code, 401)
+        self.assertEqual(reminder.status_code, 401)
+        self.assertEqual(note.status_code, 401)
+        self.assertEqual(history.status_code, 401)
+        self.assertEqual(me.status_code, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

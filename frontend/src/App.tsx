@@ -10,26 +10,103 @@ import {
   type ConversationMessage,
 } from '@pipecat-ai/client-react'
 import { WebSocketTransport } from '@pipecat-ai/websocket-transport'
+import { authApi as api, useAuth, type UserProfile } from './auth'
 
 type Page = 'Home' | 'AI Assistant' | 'My Tasks' | 'Reminders' | 'My Notes' | 'History' | 'Settings'
 type Task = { id: number; title: string; due_date?: string; status: string }
 type Reminder = { id: number; title: string; remind_at: string; status: string }
 type Note = { id: number; title?: string; content: string }
-const API = 'http://127.0.0.1:8000'
-const PIPECAT_START_URL = 'http://localhost:7860/start'
-
-async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API}${path}`, {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...options?.headers },
-  })
-  if (!response.ok) throw new Error(await response.text())
-  return response.json()
-}
+const PIPECAT_START_URL =
+  (import.meta.env.VITE_PIPECAT_START_URL as string | undefined) ||
+  'http://localhost:7860/start'
 
 const navItems: Page[] = ['Home', 'AI Assistant', 'My Tasks', 'Reminders', 'My Notes', 'History', 'Settings']
 
 export default function App() {
+  const { user, loading, login, register, logout } = useAuth()
+  if (loading) return <div className="auth-screen"><div className="auth-card"><p>Loading HelpMate...</p></div></div>
+  if (!user) return <AuthScreen onLogin={login} onRegister={register} />
+  return <DashboardApp user={user} onLogout={logout} />
+}
+
+function AuthScreen({
+  onLogin,
+  onRegister,
+}: {
+  onLogin: (email: string, password: string) => Promise<void>
+  onRegister: (name: string, email: string, password: string) => Promise<void>
+}) {
+  const [mode, setMode] = useState<'login' | 'register'>('login')
+  const [name, setName] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  async function submitAuth(event: FormEvent) {
+    event.preventDefault()
+    setError('')
+    if (mode === 'register') {
+      if (password.length < 10) {
+        setError('Password must be at least 10 characters.')
+        return
+      }
+      if (!/[A-Z]/.test(password)) {
+        setError('Password must contain an uppercase letter.')
+        return
+      }
+      if (!/[a-z]/.test(password)) {
+        setError('Password must contain a lowercase letter.')
+        return
+      }
+      if (!/[0-9]/.test(password)) {
+        setError('Password must contain a number.')
+        return
+      }
+    }
+    setSubmitting(true)
+    try {
+      if (mode === 'register') await onRegister(name, email, password)
+      else await onLogin(email, password)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Authentication failed.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <main className="auth-screen">
+      <section className="auth-card card">
+        <div className="brand auth-brand"><span className="brand-mark">H</span><span>HelpMate AI</span></div>
+        <h1>{mode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
+        <p className="muted">{mode === 'login' ? 'Sign in to access your personal dashboard.' : 'Create a private account for your tasks, reminders and notes.'}</p>
+        <div className="auth-tabs">
+          <button type="button" className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Login</button>
+          <button type="button" className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Register</button>
+        </div>
+        <form className="auth-form" onSubmit={submitAuth}>
+          {mode === 'register' && <input value={name} onChange={event => setName(event.target.value)} placeholder="Name" autoComplete="name" required />}
+          <input value={email} onChange={event => setEmail(event.target.value)} placeholder="Email" type="email" autoComplete="email" required />
+          <input
+            value={password}
+            onChange={event => setPassword(event.target.value)}
+            placeholder="Password"
+            type="password"
+            minLength={mode === 'register' ? 10 : undefined}
+            autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+            required
+          />
+          {mode === 'register' && <p className="password-hint">Use at least 10 characters with uppercase, lowercase, and a number.</p>}
+          {error && <p className="auth-error" role="alert">{error}</p>}
+          <button className="primary" type="submit" disabled={submitting}>{submitting ? 'Please wait...' : mode === 'login' ? 'Login' : 'Create account'}</button>
+        </form>
+      </section>
+    </main>
+  )
+}
+
+function DashboardApp({ user, onLogout }: { user: UserProfile; onLogout: () => Promise<void> }) {
   const [page, setPage] = useState<Page>('Home')
   const [tasks, setTasks] = useState<Task[]>([])
   const [reminders, setReminders] = useState<Reminder[]>([])
@@ -56,6 +133,10 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [page])
+
+  useEffect(() => {
     void refresh()
     void api('/api/conversation', { method: 'DELETE' }).catch(() => {
       setError('Could not clear previous assistant conversation.')
@@ -73,6 +154,16 @@ export default function App() {
             </button>
           ))}
         </nav>
+        <div className="sidebar-account">
+          <span className="sidebar-user-name">{user.name}</span>
+          <button
+            type="button"
+            className="logout-button"
+            onClick={() => void onLogout().catch(() => undefined)}
+          >
+            Log out
+          </button>
+        </div>
       </aside>
       <main>
         {page !== 'AI Assistant' && (
@@ -81,17 +172,19 @@ export default function App() {
               <p className="eyebrow">Personal assistant</p>
               <h1>{page}</h1>
             </div>
-            <button className="avatar" title="Settings" onClick={() => setPage('Settings')}>HM</button>
+            <button className="avatar" title="Settings" onClick={() => setPage('Settings')}>
+              {user.name.trim().slice(0, 2).toUpperCase()}
+            </button>
           </header>
         )}
         {error && <div className="notice">{error}</div>}
-        {page === 'Home' && <Home tasks={tasks} reminders={reminders} notes={notes} setPage={setPage} />}
+        {page === 'Home' && <Home name={user.name} tasks={tasks} reminders={reminders} notes={notes} setPage={setPage} />}
         {page === 'AI Assistant' && <Assistant refresh={refresh} />}
         {page === 'My Tasks' && <Tasks tasks={tasks} refresh={refresh} />}
         {page === 'Reminders' && <Reminders reminders={reminders} refresh={refresh} />}
         {page === 'My Notes' && <Notes notes={notes} refresh={refresh} />}
         {page === 'History' && <History history={history} />}
-        {page === 'Settings' && <Settings />}
+        {page === 'Settings' && <Settings user={user} onLogout={onLogout} />}
       </main>
     </div>
   )
@@ -101,13 +194,14 @@ function Card({ title, value, detail }: { title: string; value: string | number;
   return <section className="card stat-card"><p>{title}</p><strong>{value}</strong><span>{detail}</span></section>
 }
 
-function Home({ tasks, reminders, notes, setPage }: { tasks: Task[]; reminders: Reminder[]; notes: Note[]; setPage: (page: Page) => void }) {
+function Home({ name, tasks, reminders, notes, setPage }: { name: string; tasks: Task[]; reminders: Reminder[]; notes: Note[]; setPage: (page: Page) => void }) {
   const pending = tasks.filter(task => task.status === 'pending')
   const upcoming = reminders.filter(reminder => reminder.status === 'pending').slice(0, 4)
+  const firstName = name.trim().split(/\s+/)[0] || name
   return (
     <div className="content-grid">
       <section className="welcome card">
-        <div><p className="eyebrow">Good day</p><h2>What would you like to do?</h2><p>Organize your day or ask HelpMate a question.</p></div>
+        <div><p className="eyebrow">Your personal assistant</p><h2>Welcome back, {firstName}!</h2><p>What would you like to do today?</p></div>
         <button className="primary" onClick={() => setPage('AI Assistant')}>Start conversation</button>
       </section>
       <div className="stats">
@@ -183,12 +277,18 @@ function AssistantSession({ client, refresh }: { client: PipecatClient; refresh:
     setConnecting(true)
     setVoiceError('')
     try {
+      const voiceSession = await api<{ session_token: string; expires_at: string }>(
+        '/api/voice/session',
+        { method: 'POST' },
+      )
       const response = await client.startBot({
         endpoint: PIPECAT_START_URL,
-        requestData: { transport: 'websocket' },
+        requestData: {
+          transport: 'websocket',
+        },
       })
       if (attempt !== connectionAttempt.current) return
-      const connectParams = websocketConnectionParams(response)
+      const connectParams = websocketConnectionParams(response, voiceSession.session_token)
       await client.connect(connectParams)
       if (attempt !== connectionAttempt.current) {
         await client.disconnect()
@@ -328,11 +428,12 @@ function AssistantSession({ client, refresh }: { client: PipecatClient; refresh:
   )
 }
 
-function websocketConnectionParams(response: unknown): { wsUrl: string } {
+function websocketConnectionParams(response: unknown, voiceSessionToken: string): { wsUrl: string } {
   if (!response || typeof response !== 'object' || !('wsUrl' in response) || typeof response.wsUrl !== 'string') {
     throw new Error('The Pipecat runner did not return a WebSocket URL.')
   }
   const socketUrl = new URL(response.wsUrl)
+  socketUrl.searchParams.set('helpmate_session_token', voiceSessionToken)
   if ('token' in response && typeof response.token === 'string' && response.token) {
     socketUrl.searchParams.set('token', response.token)
   }
@@ -426,7 +527,23 @@ function History({ history }: { history: Array<{ id: number; kind: string; title
   return <section className="card list-card history-list">{history.length ? history.map(item => <div className="row" key={item.id}><span className="clock">◷</span><div><strong>{item.title}</strong><small>{item.kind} · {item.created_at}</small></div></div>) : <p className="empty">No activity recorded yet.</p>}</section>
 }
 
-function Settings() {
+function Settings({
+  user,
+  onLogout,
+}: {
+  user: UserProfile
+  onLogout: () => Promise<void>
+}) {
   const [voice, setVoice] = useState(true)
-  return <section className="card settings-card"><h3>Assistant preferences</h3><label><span>Voice responses</span><input type="checkbox" checked={voice} onChange={e => setVoice(e.target.checked)} /></label><label><span>Default task view</span><select><option>Pending tasks</option><option>All tasks</option></select></label><p className="muted">Provider and API settings remain in the project .env file.</p></section>
+  return (
+    <section className="card settings-card">
+      <h3>Account</h3>
+      <p><strong>{user.name}</strong><br /><span className="muted">{user.email}</span></p>
+      <h3>Assistant preferences</h3>
+      <label><span>Voice responses</span><input type="checkbox" checked={voice} onChange={e => setVoice(e.target.checked)} /></label>
+      <label><span>Default task view</span><select><option>Pending tasks</option><option>All tasks</option></select></label>
+      <p className="muted">Provider and API settings remain on the server.</p>
+      <button className="danger" type="button" onClick={() => void onLogout().catch(() => undefined)}>Logout</button>
+    </section>
+  )
 }

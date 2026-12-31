@@ -23,7 +23,7 @@ unnecessary detail. If more detail would help, offer it.
 
 - Create, list, update, complete, and delete tasks.
 - Create, list, update, complete, and delete reminders.
-- Save and search personal notes.
+- Save, search, update, and delete personal notes.
 - Search the local HelpMate knowledge base.
 
 # Rules
@@ -46,7 +46,7 @@ Use search_helpmate_knowledge_base for information in the local knowledge base.
 Use create_task, list_tasks, update_task, complete_task, and delete_task for tasks.
 Use create_reminder, list_reminders, update_reminder, complete_reminder, and
 delete_reminder for reminders.
-Use save_note and search_notes for notes.
+Use save_note, search_notes, update_note, and delete_note for notes.
 
 For explicit calendar dates, use ISO 8601 format (YYYY-MM-DD). Reminder times should
 use 24-hour HH:MM format. Do not silently substitute a missing date or time.
@@ -65,12 +65,14 @@ class HelpMateApiError(Exception):
 _API_TIMEOUT = httpx.Timeout(connect=3.0, read=12.0, write=8.0, pool=3.0)
 _api_client: httpx.AsyncClient | None = None
 _active_api_sessions = 0
+_api_session_token: str | None = None
 
 
-def _create_api_client() -> httpx.AsyncClient:
+def _create_api_client(session_token: str | None = None) -> httpx.AsyncClient:
     token = os.getenv("HELPMATE_SERVICE_TOKEN", "").strip()
     if not token:
         raise HelpMateApiError("FastAPI service authentication is not configured.")
+    session_token = (session_token or "").strip()
 
     base_url = os.getenv("HELPMATE_API_BASE_URL", "http://127.0.0.1:8000").strip().rstrip("/")
     if not base_url:
@@ -85,9 +87,17 @@ def _create_api_client() -> httpx.AsyncClient:
             raise HelpMateApiError(
                 "HELPMATE_API_BASE_URL must use HTTPS outside local development."
             )
+        if not session_token:
+            raise HelpMateApiError("A valid authenticated voice session is required.")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Helpmate-Service-Token": token,
+            "X-Helpmate-Session-Token": session_token,
+            "Accept": "application/json",
+        }
         return httpx.AsyncClient(
             base_url=parsed_base_url,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            headers=headers,
             timeout=_API_TIMEOUT,
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             follow_redirects=False,
@@ -96,29 +106,39 @@ def _create_api_client() -> httpx.AsyncClient:
         raise HelpMateApiError("HELPMATE_API_BASE_URL is invalid.") from exc
 
 
-def _get_api_client() -> httpx.AsyncClient:
+def _get_api_client(session_token: str | None = None) -> httpx.AsyncClient:
     global _api_client
     if _api_client is None or _api_client.is_closed:
-        _api_client = _create_api_client()
+        _api_client = _create_api_client(session_token)
     return _api_client
 
 
-async def acquire_api_client() -> None:
+async def acquire_api_client(session_token: str | None = None) -> None:
     """Keep the reusable client alive while one or more bot sessions are active."""
-    global _active_api_sessions
-    _get_api_client()
+    global _active_api_sessions, _api_client, _api_session_token
+    new_session_token = (session_token or "").strip() or None
+    if (
+        _api_client is not None
+        and not _api_client.is_closed
+        and _api_session_token != new_session_token
+    ):
+        await _api_client.aclose()
+        _api_client = None
+    _api_session_token = new_session_token
+    _get_api_client(new_session_token)
     _active_api_sessions += 1
 
 
 async def release_api_client() -> None:
     """Close the shared HTTP client after the last bot session has ended."""
-    global _active_api_sessions, _api_client
+    global _active_api_sessions, _api_client, _api_session_token
     if _active_api_sessions == 0:
         return
     _active_api_sessions -= 1
     if _active_api_sessions == 0 and _api_client is not None:
         client = _api_client
         _api_client = None
+        _api_session_token = None
         await client.aclose()
 
 
@@ -174,6 +194,11 @@ async def _call_api_tool(
             {**failure_result, "success": False, "error": str(exc)}
         )
         return None
+
+
+async def verify_voice_session() -> dict[str, Any]:
+    """Verify that the Pipecat session is bound to an authenticated local user."""
+    return await _request_api("GET", "/internal/voice/session/verify")
 
 
 async def search_helpmate_knowledge_base(params: FunctionCallParams, query: str):
@@ -350,6 +375,46 @@ async def search_notes(params: FunctionCallParams, query: str = ""):
         await params.result_callback({"notes": result, "count": len(result)})
 
 
+async def update_note(
+    params: FunctionCallParams,
+    note_id: int,
+    content: str,
+    title: str | None = None,
+):
+    payload: dict[str, Any] = {"content": content}
+    if title is not None:
+        payload["title"] = title
+    result = await _call_api_tool(
+        params,
+        "PATCH",
+        f"/internal/notes/{note_id}",
+        json=payload,
+        failure_result={"updated": False, "id": note_id},
+    )
+    if result is not None:
+        await params.result_callback({"updated": True, **result})
+
+
+async def delete_note(
+    params: FunctionCallParams,
+    note_id: int,
+    confirmed: bool = False,
+):
+    if not confirmed:
+        await params.result_callback(
+            {"deleted": False, "confirmation_required": True, "id": note_id}
+        )
+        return
+    result = await _call_api_tool(
+        params,
+        "DELETE",
+        f"/internal/notes/{note_id}",
+        failure_result={"deleted": False, "id": note_id},
+    )
+    if result is not None:
+        await params.result_callback({"deleted": True, "id": note_id})
+
+
 HELPMATE_TOOLS = [
     search_helpmate_knowledge_base,
     create_task,
@@ -364,4 +429,6 @@ HELPMATE_TOOLS = [
     delete_reminder,
     save_note,
     search_notes,
+    update_note,
+    delete_note,
 ]
