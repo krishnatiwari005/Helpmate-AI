@@ -1,0 +1,432 @@
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { PipecatClient } from '@pipecat-ai/client-js'
+import {
+  PipecatClientAudio,
+  PipecatClientProvider,
+  usePipecatClientMicControl,
+  usePipecatClientTransportState,
+  usePipecatConversation,
+  type BotOutputText,
+  type ConversationMessage,
+} from '@pipecat-ai/client-react'
+import { WebSocketTransport } from '@pipecat-ai/websocket-transport'
+
+type Page = 'Home' | 'AI Assistant' | 'My Tasks' | 'Reminders' | 'My Notes' | 'History' | 'Settings'
+type Task = { id: number; title: string; due_date?: string; status: string }
+type Reminder = { id: number; title: string; remind_at: string; status: string }
+type Note = { id: number; title?: string; content: string }
+const API = 'http://127.0.0.1:8000'
+const PIPECAT_START_URL = 'http://localhost:7860/start'
+
+async function api<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(`${API}${path}`, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+  })
+  if (!response.ok) throw new Error(await response.text())
+  return response.json()
+}
+
+const navItems: Page[] = ['Home', 'AI Assistant', 'My Tasks', 'Reminders', 'My Notes', 'History', 'Settings']
+
+export default function App() {
+  const [page, setPage] = useState<Page>('Home')
+  const [tasks, setTasks] = useState<Task[]>([])
+  const [reminders, setReminders] = useState<Reminder[]>([])
+  const [notes, setNotes] = useState<Note[]>([])
+  const [history, setHistory] = useState<Array<{ id: number; kind: string; title: string; created_at: string }>>([])
+  const [error, setError] = useState('')
+
+  const refresh = useCallback(async () => {
+    try {
+      const [taskData, reminderData, noteData, historyData] = await Promise.all([
+        api<Task[]>('/api/tasks?status=all'),
+        api<Reminder[]>('/api/reminders?status=all'),
+        api<Note[]>('/api/notes'),
+        api<Array<{ id: number; kind: string; title: string; created_at: string }>>('/api/history'),
+      ])
+      setTasks(taskData)
+      setReminders(reminderData)
+      setNotes(noteData)
+      setHistory(historyData)
+      setError('')
+    } catch {
+      setError('Dashboard API is offline. Start it with "python main.py api".')
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+    void api('/api/conversation', { method: 'DELETE' }).catch(() => {
+      setError('Could not clear previous assistant conversation.')
+    })
+  }, [refresh])
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand"><span className="brand-mark">H</span><span>HelpMate AI</span></div>
+        <nav>
+          {navItems.map(item => (
+            <button key={item} className={page === item ? 'nav-item active' : 'nav-item'} onClick={() => setPage(item)}>
+              <span className="nav-dot" />{item}
+            </button>
+          ))}
+        </nav>
+      </aside>
+      <main>
+        {page !== 'AI Assistant' && (
+          <header className="topbar">
+            <div>
+              <p className="eyebrow">Personal assistant</p>
+              <h1>{page}</h1>
+            </div>
+            <button className="avatar" title="Settings" onClick={() => setPage('Settings')}>HM</button>
+          </header>
+        )}
+        {error && <div className="notice">{error}</div>}
+        {page === 'Home' && <Home tasks={tasks} reminders={reminders} notes={notes} setPage={setPage} />}
+        {page === 'AI Assistant' && <Assistant refresh={refresh} />}
+        {page === 'My Tasks' && <Tasks tasks={tasks} refresh={refresh} />}
+        {page === 'Reminders' && <Reminders reminders={reminders} refresh={refresh} />}
+        {page === 'My Notes' && <Notes notes={notes} refresh={refresh} />}
+        {page === 'History' && <History history={history} />}
+        {page === 'Settings' && <Settings />}
+      </main>
+    </div>
+  )
+}
+
+function Card({ title, value, detail }: { title: string; value: string | number; detail: string }) {
+  return <section className="card stat-card"><p>{title}</p><strong>{value}</strong><span>{detail}</span></section>
+}
+
+function Home({ tasks, reminders, notes, setPage }: { tasks: Task[]; reminders: Reminder[]; notes: Note[]; setPage: (page: Page) => void }) {
+  const pending = tasks.filter(task => task.status === 'pending')
+  const upcoming = reminders.filter(reminder => reminder.status === 'pending').slice(0, 4)
+  return (
+    <div className="content-grid">
+      <section className="welcome card">
+        <div><p className="eyebrow">Good day</p><h2>What would you like to do?</h2><p>Organize your day or ask HelpMate a question.</p></div>
+        <button className="primary" onClick={() => setPage('AI Assistant')}>Start conversation</button>
+      </section>
+      <div className="stats">
+        <Card title="Pending tasks" value={pending.length} detail="Across your task list" />
+        <Card title="Reminders" value={upcoming.length} detail="Still upcoming" />
+        <Card title="Saved notes" value={notes.length} detail="Open My Notes" />
+      </div>
+      <section className="card list-card">
+        <div className="section-heading"><h3>Today's tasks</h3><button onClick={() => setPage('My Tasks')}>View all</button></div>
+        {pending.length ? pending.slice(0, 5).map(task => <div className="row" key={task.id}><span className="check" /><div><strong>{task.title}</strong><small>{task.due_date || 'No due date'}</small></div></div>) : <p className="empty">No pending tasks.</p>}
+      </section>
+      <section className="card list-card">
+        <div className="section-heading"><h3>Upcoming reminders</h3><button onClick={() => setPage('Reminders')}>View all</button></div>
+        {upcoming.length ? upcoming.map(reminder => <div className="row" key={reminder.id}><span className="clock">◷</span><div><strong>{reminder.title}</strong><small>{reminder.remind_at}</small></div></div>) : <p className="empty">No upcoming reminders.</p>}
+      </section>
+    </div>
+  )
+}
+
+function Assistant({ refresh }: { refresh: () => Promise<void> }) {
+  const client = useMemo(() => new PipecatClient({
+    transport: new WebSocketTransport(),
+    enableMic: true,
+    enableCam: false,
+  }), [])
+
+  return (
+    <PipecatClientProvider client={client}>
+      <AssistantSession client={client} refresh={refresh} />
+    </PipecatClientProvider>
+  )
+}
+
+function AssistantSession({ client, refresh }: { client: PipecatClient; refresh: () => Promise<void> }) {
+  const transportState = usePipecatClientTransportState()
+  const { enableMic, isMicEnabled } = usePipecatClientMicControl()
+  const handleMessageUpdated = useCallback((message: ConversationMessage) => {
+    if (message.role === 'function_call' && message.functionCall?.status === 'completed') {
+      void refresh()
+    }
+  }, [refresh])
+  const { messages, sendText } = usePipecatConversation({
+    onMessageUpdated: handleMessageUpdated,
+  })
+  const [connecting, setConnecting] = useState(false)
+  const [voiceError, setVoiceError] = useState('')
+  const [showConversation, setShowConversation] = useState(true)
+  const [draft, setDraft] = useState('')
+  const connectionAttempt = useRef(0)
+  const connectionInProgress = useRef(false)
+  const connected = transportState === 'connected' || transportState === 'ready'
+
+  useEffect(() => () => {
+    connectionAttempt.current += 1
+    void client.disconnect()
+  }, [client])
+
+  useEffect(() => {
+    if (!connected) return
+    const timer = window.setInterval(() => { void refresh() }, 2000)
+    return () => window.clearInterval(timer)
+  }, [connected, refresh])
+
+  async function startCall(initialMessage?: string) {
+    if (connectionInProgress.current) return
+    if (connected) {
+      if (initialMessage) await sendText(initialMessage)
+      return
+    }
+
+    connectionInProgress.current = true
+    const attempt = ++connectionAttempt.current
+    setConnecting(true)
+    setVoiceError('')
+    try {
+      const response = await client.startBot({
+        endpoint: PIPECAT_START_URL,
+        requestData: { transport: 'websocket' },
+      })
+      if (attempt !== connectionAttempt.current) return
+      const connectParams = websocketConnectionParams(response)
+      await client.connect(connectParams)
+      if (attempt !== connectionAttempt.current) {
+        await client.disconnect()
+        return
+      }
+      if (initialMessage) {
+        setShowConversation(true)
+        await sendText(initialMessage)
+      }
+    } catch (error) {
+      if (attempt === connectionAttempt.current) {
+        setVoiceError(error instanceof Error
+          ? `Could not connect to the Pipecat voice agent: ${error.message}`
+          : 'Could not connect to the Pipecat voice agent.')
+        await client.disconnect()
+      }
+    } finally {
+      if (attempt === connectionAttempt.current) {
+        connectionInProgress.current = false
+        setConnecting(false)
+      }
+    }
+  }
+
+  async function send(message: string) {
+    const text = message.trim()
+    if (!text || connectionInProgress.current) return
+    setShowConversation(true)
+    setDraft('')
+    try {
+      if (connected) await sendText(text)
+      else await startCall(text)
+    } catch (error) {
+      setVoiceError(error instanceof Error ? error.message : 'Could not send your message to the voice agent.')
+    }
+  }
+
+  async function endCall() {
+    connectionAttempt.current += 1
+    connectionInProgress.current = false
+    setConnecting(false)
+    await client.disconnect()
+  }
+
+  async function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await document.documentElement.requestFullscreen()
+    } catch {
+      setVoiceError('Fullscreen mode is not available in this browser.')
+    }
+  }
+
+  const state = connecting ? 'thinking' : connected && isMicEnabled ? 'listening' : 'idle'
+  const statusText = connecting ? 'Connecting to Pipecat' : connected ? isMicEnabled ? 'Listening' : 'Microphone muted' : 'Ready to talk'
+  const suggestions = [
+    'How do I add a task for tomorrow?',
+    'How can I set a reminder?',
+    'What can you help me with?',
+    'Explain what an API is',
+    'Help me plan my day',
+  ]
+
+  return (
+    <section className="assistant-screen">
+      <div className="assistant-page-heading">
+        <div>
+          <p>AI Assistant</p>
+          <span>Talk with HelpMate AI for your everyday tasks, questions and more.</span>
+        </div>
+        <div className="assistant-page-actions">
+          <span className={`ready-badge ${state}`}><i />{statusText}</span>
+          <button type="button" className="round-utility" title="Enter or exit fullscreen" aria-label="Toggle fullscreen" onClick={() => void toggleFullscreen()}>
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3" /></svg>
+          </button>
+        </div>
+      </div>
+      <div className="assistant-layout">
+        <div className="voice-hero">
+          <PipecatClientAudio />
+          <div className={`orb-wrap ${state}`} aria-hidden="true"><div className="help-orb" /></div>
+          <div className="voice-label"><span>✦</span> Voice Assistant</div>
+          <h2>HelpMate <em>AI</em></h2>
+          <h3>Your Everyday Voice Assistant</h3>
+          <p className="voice-tagline">Talk, ask, plan, remind and stay organized<br />with your AI companion.</p>
+          <div className="voice-controls">
+            <button type="button" className={`round-control chat-control ${showConversation ? 'selected' : ''}`} title="Show conversation" aria-label="Show conversation" onClick={() => setShowConversation(value => !value)}>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-6a7.5 7.5 0 1 1 17-3.5Z" /><path d="M8 11h8m-8 3h5" /></svg>
+            </button>
+            <button
+              type="button"
+              className={`call-button ${state}`}
+              onClick={() => connected ? enableMic(!isMicEnabled) : void startCall()}
+              disabled={connecting}
+              aria-label={connected ? isMicEnabled ? 'Mute microphone' : 'Unmute microphone' : 'Start voice call'}
+              title={connected ? isMicEnabled ? 'Mute microphone' : 'Unmute microphone' : 'Start voice call'}
+            >
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Z" /><path d="M19 11a7 7 0 0 1-14 0M12 18v4m-4 0h8" /></svg>
+            </button>
+            <button type="button" className="round-control hangup-control" title="End conversation" aria-label="End conversation" onClick={() => void endCall()} disabled={!connected && !connecting}>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4.5 15.5a12 12 0 0 1 15 0l1.5 1.2-2.2 3.1a1.5 1.5 0 0 1-1.8.5l-2.5-1a1.5 1.5 0 0 1-.9-1.3l-.1-1.2a13 13 0 0 0-3 0l-.1 1.2a1.5 1.5 0 0 1-.9 1.3l-2.5 1a1.5 1.5 0 0 1-1.8-.5L3 16.7Z" /></svg>
+            </button>
+          </div>
+          <p className="tap-hint">{connected ? 'Your audio is connected to the HelpMate voice pipeline.' : 'Tap the microphone to start a continuous voice conversation.'}</p>
+          {voiceError && <p className="voice-error" role="alert">{voiceError}</p>}
+        </div>
+        <aside className="try-saying">
+          <h3><span>✦</span> Try saying</h3>
+          {suggestions.map((suggestion, index) => (
+            <button type="button" key={suggestion} disabled={connecting} onClick={() => void send(suggestion)}>
+              <span className="suggestion-icon">{['✓', '♧', '☷', '▣', '◷'][index]}</span>
+              <span>{suggestion}</span>
+            </button>
+          ))}
+        </aside>
+        {showConversation && (
+          <section className="conversation-panel">
+            <div className="conversation-heading"><h3>Conversation</h3><button type="button" onClick={() => setShowConversation(false)} aria-label="Hide conversation">Hide</button></div>
+            <div className="chat-area">
+              {messages.map((message, index) => {
+                const isToolCall = message.role === 'function_call'
+                const text = isToolCall
+                  ? `${message.functionCall?.function_name?.replace(/_/g, ' ') || 'Assistant tool'} · ${message.functionCall?.status || 'started'}`
+                  : conversationMessageText(message)
+                return <div className={`bubble ${isToolCall ? 'function-call' : message.role}`} key={message.functionCall?.tool_call_id || message.msgId || `${message.role}-${message.createdAt}-${index}`}>{text}</div>
+              })}
+              {!messages.length && <p className="empty">Start a voice call or send a message to talk with HelpMate.</p>}
+            </div>
+            <form className="conversation-input" onSubmit={event => { event.preventDefault(); void send(draft) }}>
+              <input value={draft} onChange={event => setDraft(event.target.value)} placeholder="Message HelpMate..." aria-label="Message HelpMate" />
+              <button className="send" type="submit" disabled={!draft.trim() || connecting} aria-label="Send message">Send</button>
+            </form>
+          </section>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function websocketConnectionParams(response: unknown): { wsUrl: string } {
+  if (!response || typeof response !== 'object' || !('wsUrl' in response) || typeof response.wsUrl !== 'string') {
+    throw new Error('The Pipecat runner did not return a WebSocket URL.')
+  }
+  const socketUrl = new URL(response.wsUrl)
+  if ('token' in response && typeof response.token === 'string' && response.token) {
+    socketUrl.searchParams.set('token', response.token)
+  }
+  return { wsUrl: socketUrl.toString() }
+}
+
+function conversationMessageText(message: ConversationMessage): string {
+  return message.parts.map(part => {
+    if (typeof part.text === 'string' || typeof part.text === 'number') return String(part.text)
+    if (isBotOutputText(part.text)) return `${part.text.spoken}${part.text.unspoken}`
+    return ''
+  }).join('')
+}
+
+function isBotOutputText(value: unknown): value is BotOutputText {
+  return typeof value === 'object' && value !== null && 'spoken' in value && 'unspoken' in value
+    && typeof value.spoken === 'string' && typeof value.unspoken === 'string'
+}
+
+function Tasks({ tasks, refresh }: { tasks: Task[]; refresh: () => Promise<void> }) {
+  const [title, setTitle] = useState('')
+  const [dueDate, setDueDate] = useState('')
+  async function add(event: FormEvent) {
+    event.preventDefault()
+    if (!title.trim()) return
+    await api('/api/tasks', { method: 'POST', body: JSON.stringify({ title, due_date: dueDate || null }) })
+    setTitle(''); setDueDate(''); await refresh()
+  }
+  return (
+    <section className="card manager">
+      <form className="inline-form" onSubmit={add}><input value={title} onChange={e => setTitle(e.target.value)} placeholder="New task" /><input type="date" value={dueDate} onChange={e => setDueDate(e.target.value)} /><button className="primary" type="submit">Add task</button></form>
+      <div className="task-list">{tasks.map(task => (
+        <div className="manager-row" key={task.id}>
+          <button className={task.status === 'completed' ? 'check done' : 'check'} title="Complete" onClick={async () => { await api(`/api/tasks/${task.id}/complete`, { method: 'POST' }); await refresh() }} />
+          <div className="grow"><strong className={task.status === 'completed' ? 'completed' : ''}>{task.title}</strong><small>{task.due_date || 'No due date'}</small></div>
+          <button className="danger" onClick={async () => { await api(`/api/tasks/${task.id}`, { method: 'DELETE' }); await refresh() }}>Delete</button>
+        </div>
+      ))}{!tasks.length && <p className="empty">No tasks saved yet.</p>}</div>
+    </section>
+  )
+}
+
+function Reminders({ reminders, refresh }: { reminders: Reminder[]; refresh: () => Promise<void> }) {
+  const [title, setTitle] = useState('')
+  const [at, setAt] = useState('')
+  async function add(event: FormEvent) {
+    event.preventDefault()
+    if (!title.trim() || !at) return
+    await api('/api/reminders', { method: 'POST', body: JSON.stringify({ title, remind_at: at }) })
+    setTitle(''); setAt(''); await refresh()
+  }
+  return (
+    <section className="card manager">
+      <form className="inline-form" onSubmit={add}><input value={title} onChange={e => setTitle(e.target.value)} placeholder="Reminder" /><input type="datetime-local" value={at} onChange={e => setAt(e.target.value)} /><button className="primary" type="submit">Add reminder</button></form>
+      <div>{reminders.map(reminder => <div className="manager-row" key={reminder.id}><span className="clock">◷</span><div className="grow"><strong>{reminder.title}</strong><small>{reminder.remind_at}</small></div><button className="danger" onClick={async () => { await api(`/api/reminders/${reminder.id}`, { method: 'DELETE' }); await refresh() }}>Delete</button></div>)}</div>
+    </section>
+  )
+}
+
+function Notes({ notes, refresh }: { notes: Note[]; refresh: () => Promise<void> }) {
+  const [query, setQuery] = useState('')
+  const [title, setTitle] = useState('')
+  const [content, setContent] = useState('')
+  const [editing, setEditing] = useState<number | null>(null)
+  async function save(event: FormEvent) {
+    event.preventDefault()
+    if (!content.trim()) return
+    if (editing) await api(`/api/notes/${editing}`, { method: 'PATCH', body: JSON.stringify({ title, content }) })
+    else await api('/api/notes', { method: 'POST', body: JSON.stringify({ title, content }) })
+    setTitle(''); setContent(''); setEditing(null); await refresh()
+  }
+  async function search() {
+    try {
+      const found = await api<Note[]>(`/api/notes?q=${encodeURIComponent(query)}`)
+      if (found.length) {
+        setTitle(found[0].title || '')
+        setContent(found[0].content)
+        setEditing(found[0].id)
+      }
+    } catch { /* Notice is handled by the parent refresh state. */ }
+  }
+  return (
+    <section className="notes-layout">
+      <div className="card note-search"><div className="search-row"><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search notes..." /><button onClick={() => void search()}>Search</button></div>{notes.map(note => <button className="note-list-item" key={note.id} onClick={() => { setEditing(note.id); setTitle(note.title || ''); setContent(note.content) }}><strong>{note.title || 'Untitled note'}</strong><span>{note.content}</span></button>)}</div>
+      <form className="card note-editor" onSubmit={save}><input value={title} onChange={e => setTitle(e.target.value)} placeholder="Note title" /><textarea value={content} onChange={e => setContent(e.target.value)} placeholder="Write a note..." /><div className="editor-actions">{editing && <button type="button" className="danger" onClick={async () => { await api(`/api/notes/${editing}`, { method: 'DELETE' }); setEditing(null); setTitle(''); setContent(''); await refresh() }}>Delete</button>}<button className="primary" type="submit">Save note</button></div></form>
+    </section>
+  )
+}
+
+function History({ history }: { history: Array<{ id: number; kind: string; title: string; created_at: string }> }) {
+  return <section className="card list-card history-list">{history.length ? history.map(item => <div className="row" key={item.id}><span className="clock">◷</span><div><strong>{item.title}</strong><small>{item.kind} · {item.created_at}</small></div></div>) : <p className="empty">No activity recorded yet.</p>}</section>
+}
+
+function Settings() {
+  const [voice, setVoice] = useState(true)
+  return <section className="card settings-card"><h3>Assistant preferences</h3><label><span>Voice responses</span><input type="checkbox" checked={voice} onChange={e => setVoice(e.target.checked)} /></label><label><span>Default task view</span><select><option>Pending tasks</option><option>All tasks</option></select></label><p className="muted">Provider and API settings remain in the project .env file.</p></section>
+}

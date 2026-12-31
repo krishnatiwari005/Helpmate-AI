@@ -1,0 +1,5 @@
+pipecat-ai[cli]
+fastapi
+pipecat_ai_prebuilt
+python-dotenv
+inferedge-moss
