@@ -10,29 +10,77 @@ HelpMate AI is a voice-first personal assistant with a React dashboard and a rea
 
 ```mermaid
 flowchart LR
-    Browser[React, Vite, TypeScript dashboard]
-    API[FastAPI REST APIs<br/>Authentication and authorization]
-    Runner[Pipecat runner<br/>WebSocket transport]
-    STT[Groq Whisper STT]
-    LLM[OpenRouter LLM]
-    TTS[Groq Orpheus TTS]
-    Tools[Pipecat tool handlers<br/>Per-session authenticated HTTP client]
-    KB[Local Markdown knowledge<br/>Optional MOSS retrieval]
-    ORM[SQLAlchemy 2.x<br/>PostgreSQL sessions and models]
-    DB[(PostgreSQL)]
+    subgraph Client[React client]
+        UI[React dashboard<br/>Vite and TypeScript]
+    end
+
+    subgraph Backend[FastAPI backend]
+        PublicAPI[REST API<br/>Authentication and dashboard data]
+        InternalAPI[Protected internal API<br/>Service and voice-session validation]
+        ORM[SQLAlchemy sessions and ORM]
+    end
+
+    subgraph Pipecat[Pipecat runner and voice pipeline]
+        Runner[Runner start endpoint]
+        Transport[WebSocket transport]
+        Turn[Input and user-turn aggregation]
+        STT[Groq Whisper<br/>Speech to Text]
+        Retrieval[Optional MOSS retrieval]
+        LLM[OpenRouter LLM<br/>Response and tool calls]
+        ToolRouter[Pipecat tool handlers<br/>One HTTP client per session]
+        TTS[Groq Orpheus<br/>Text to Speech]
+    end
+
+    Knowledge[Local Markdown knowledge base]
+    PostgreSQL[(PostgreSQL)]
     Alembic[Alembic migrations]
 
-    Browser <-->|Dashboard REST: auth, tasks, reminders, notes, activity| API
-    Browser -->|Create and bind voice session| API
-    Browser <-->|Audio and text over WebSocket| Runner
-    Runner --> STT --> LLM --> TTS --> Runner
-    LLM -->|Tool calls| Tools
-    Tools -->|Service and voice-session credentials| API
-    LLM -.->|Knowledge context| KB
-    Tools -.->|Knowledge search| KB
-    API -->|Text-chat knowledge context| KB
-    API --> ORM --> DB
-    Alembic -->|Versioned schema changes| DB
+    UI <-->|1. Login, dashboard REST, create voice session| PublicAPI
+    UI -->|2. Start bot over HTTP| Runner
+    Runner -->|3. WebSocket details and runner token| UI
+    UI -->|4. Bind runner token to voice session| PublicAPI
+    UI <-->|5. WebSocket: user audio/text and assistant output| Transport
+
+    Transport -->|Audio frames| STT
+    STT -->|Transcription| Turn
+    Transport -->|Typed text| Turn
+    Turn -->|MOSS enabled| Retrieval
+    Retrieval --> LLM
+    Turn -.->|MOSS disabled| LLM
+
+    LLM -->|Function call| ToolRouter
+    ToolRouter -->|Authenticated HTTP request| InternalAPI
+    InternalAPI -->|User-scoped database operation| ORM
+    ORM --> PostgreSQL
+    InternalAPI -->|JSON tool result| ToolRouter
+    ToolRouter -->|Tool result added to LLM context| LLM
+    ToolRouter -->|Knowledge-search tool| Knowledge
+    Knowledge -->|Relevant snippets| ToolRouter
+
+    LLM -->|Assistant response text| TTS
+    TTS -->|Audio frames| Transport
+    Alembic -->|Versioned schema changes| PostgreSQL
 ```
 
-FastAPI is the only owner of application database operations. Pipecat handles the live voice pipeline and calls authenticated FastAPI internal APIs for task, reminder, and note tools; it never connects directly to PostgreSQL. SQLAlchemy provides the persistence layer, and Alembic manages PostgreSQL schema changes.
+### Voice-session flow
+
+1. The React client authenticates and asks FastAPI to create a scoped voice session.
+2. The client starts the Pipecat runner and receives WebSocket connection details and a runner token.
+3. The client binds that runner token to the voice session through FastAPI, then opens the WebSocket.
+4. Pipecat routes spoken audio through Whisper and typed text directly into its user-turn context. Optional MOSS retrieval can add context before the OpenRouter LLM responds.
+5. When the LLM requests a task, reminder, note, or knowledge tool, Pipecat runs the tool in its per-session context. Data tools call FastAPI's protected internal API and return the JSON result to the LLM context.
+6. The LLM response goes through Orpheus TTS and back to the React client over the WebSocket.
+
+FastAPI remains the only owner of application database operations. Pipecat does not connect to PostgreSQL; SQLAlchemy provides persistence, and Alembic manages schema changes.
+
+## Tech stack
+
+| Area | Technologies |
+|---|---|
+| Frontend | React, TypeScript, Vite |
+| Backend | Python, FastAPI, Pydantic |
+| AI and LLM | OpenRouter, MOSS semantic retrieval |
+| Voice processing | Pipecat, Groq Whisper STT, Groq Orpheus TTS, Silero VAD |
+| Database | PostgreSQL, SQLAlchemy 2.x, psycopg 3, Alembic |
+| Authentication and security | PyJWT, Argon2, CSRF tokens, secure cookie controls, user-scoped authorization |
+| Supporting libraries | HTTPX, python-dotenv, email-validator |
