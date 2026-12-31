@@ -34,7 +34,7 @@ def require_env(*names: str) -> None:
         joined = ", ".join(missing)
         raise RuntimeError(
             f"Missing environment variable(s): {joined}. "
-            "Copy values from .env.example into a local .env.local file."
+            "Configure them in the local environment or the service secret manager."
         )
 
 

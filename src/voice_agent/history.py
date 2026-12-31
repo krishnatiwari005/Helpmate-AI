@@ -1,10 +1,10 @@
-"""Simple local conversation and activity history."""
+"""Activity-history persistence used by FastAPI."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from .tools import _connect
+from .database import _connect
 
 
 def add_history(kind: str, title: str, details: str | None = None) -> dict[str, object]:

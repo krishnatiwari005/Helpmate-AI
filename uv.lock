@@ -26,6 +26,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "inferedge-moss" },
     { name = "pipecat-ai", extra = ["cli"] },
     { name = "pipecat-ai-prebuilt" },
@@ -35,6 +36,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.168.3" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "inferedge-moss" },
     { name = "pipecat-ai", extras = ["cli"] },
     { name = "pipecat-ai-prebuilt", specifier = ">=1.7.0" },

@@ -10,8 +10,8 @@ voice pipeline with a modern HelpMate AI personal-assistant experience.
 - Dashboard voice conversations stay connected until the user ends the call
 - Text messages sent through the same Pipecat pipeline and tool context
 - Create, edit, complete, and delete tasks
-- Interpret relative task due dates such as "tomorrow"
-- Create, list, and delete reminders
+- Interpret relative task and reminder dates such as "tomorrow"
+- Create, list, update, complete, and delete reminders
 - Save, search, edit, and delete notes
 - Local Markdown knowledge search
 - Optional MOSS semantic retrieval
@@ -21,11 +21,12 @@ voice pipeline with a modern HelpMate AI personal-assistant experience.
 
 - `main.py`: Pipecat runner entry point and dashboard API command
 - `src/voice_agent/agent.py`: voice pipeline and LLM context
-- `src/voice_agent/tools.py`: SQLite personal-data tools and system prompt
+- `src/voice_agent/tools.py`: Pipecat tool definitions and FastAPI HTTP client
+- `src/voice_agent/database.py`: SQLite persistence used by FastAPI
 - `src/voice_agent/history.py`: activity history
 - `src/voice_agent/knowledge_base.py`: local Markdown search
 - `src/voice_agent/moss_index.py`: MOSS index creation and refresh
-- `api.py`: FastAPI endpoints for dashboard data and persisted conversation history
+- `api.py`: FastAPI endpoints for dashboard and protected Pipecat operations
 - `frontend/`: React, TypeScript, Vite, and Tailwind dashboard
 
 ## Installation
@@ -57,6 +58,8 @@ Optional HelpMate settings:
 ```text
 HELPMATE_DB_PATH=
 HELPMATE_KNOWLEDGE_BASE_DIR=
+HELPMATE_API_BASE_URL=http://127.0.0.1:8000
+HELPMATE_SERVICE_TOKEN=
 MOSS_PROJECT_ID=
 MOSS_PROJECT_KEY=
 MOSS_INDEX_NAME=helpmate-ai-knowledge
@@ -68,6 +71,11 @@ MOSS_ALPHA=0.8
 Do not commit `.env` or `.env.local`.
 Relative `HELPMATE_DB_PATH` values are resolved from the project directory, so
 starting the backend from a different terminal location still uses the same database.
+Set the same strong `HELPMATE_SERVICE_TOKEN` for the FastAPI and Pipecat processes.
+Pipecat sends it only in the Authorization header to protected `/internal` routes.
+Do not add this token to frontend configuration or browser code. Internal service
+calls must use HTTPS outside local development. This token is service-to-service
+authentication, not end-user authentication.
 
 ## Run
 
@@ -82,6 +90,11 @@ Dashboard API:
 ```powershell
 python main.py api
 ```
+
+Start the API before the voice agent. The API owns all task, reminder, note, and
+activity-history database operations. Pipecat tool calls use
+`HELPMATE_API_BASE_URL` (default `http://127.0.0.1:8000`) and require
+`HELPMATE_SERVICE_TOKEN`.
 
 Dashboard:
 
@@ -109,3 +122,5 @@ The command uploads or diff-syncs the Markdown documents under
 ```powershell
 python main.py history
 ```
+
+The history CLI reads from the running FastAPI service; start the API first.

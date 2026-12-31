@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.168.3",
+    "httpx>=0.28.1",
     "pipecat-ai-prebuilt>=1.7.0",
     "pipecat-ai[cli]",
     "inferedge-moss",

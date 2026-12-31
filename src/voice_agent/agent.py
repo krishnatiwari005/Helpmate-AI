@@ -20,11 +20,16 @@ from .pipeline import (
     require_env,
     run_pipeline,
 )
-from .tools import HELPMATE_SYSTEM_PROMPT, HELPMATE_TOOLS
+from .tools import (
+    HELPMATE_SYSTEM_PROMPT,
+    HELPMATE_TOOLS,
+    acquire_api_client,
+    release_api_client,
+)
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
-    require_env("GROQ_API_KEY", "OPENROUTER_API_KEY")
+    require_env("GROQ_API_KEY", "OPENROUTER_API_KEY", "HELPMATE_SERVICE_TOKEN")
     stt = create_groq_stt()
     current_date = datetime.now().astimezone().date().isoformat()
     llm = create_openrouter_llm(
@@ -65,13 +70,17 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ]
     )
 
-    await run_pipeline(
-        transport,
-        runner_args,
-        processors,
-        context=context,
-        metrics=True,
-    )
+    await acquire_api_client()
+    try:
+        await run_pipeline(
+            transport,
+            runner_args,
+            processors,
+            context=context,
+            metrics=True,
+        )
+    finally:
+        await release_api_client()
 
 
 async def bot(runner_args: RunnerArguments):
