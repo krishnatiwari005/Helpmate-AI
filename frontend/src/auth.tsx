@@ -30,6 +30,8 @@ type AuthContextValue = {
   register: (name: string, email: string, password: string) => Promise<void>
   logout: () => Promise<void>
   refreshAccessToken: () => Promise<boolean>
+  setVoiceSession: (sessionToken: string) => void
+  revokeVoiceSession: () => Promise<void>
 }
 
 const API =
@@ -37,6 +39,17 @@ const API =
   `http://${window.location.hostname}:8000`
 
 let accessToken: string | null = null
+let activeVoiceSessionToken: string | null = null
+let refreshPromise: Promise<boolean> | null = null
+
+function readCookie(name: string): string | null {
+  const prefix = `${name}=`
+  const item = document.cookie
+    .split(';')
+    .map(cookie => cookie.trim())
+    .find(cookie => cookie.startsWith(prefix))
+  return item ? decodeURIComponent(item.slice(prefix.length)) : null
+}
 
 async function readError(response: Response): Promise<string> {
   try {
@@ -63,17 +76,29 @@ async function readError(response: Response): Promise<string> {
 }
 
 async function refreshAccessToken(): Promise<boolean> {
-  const response = await fetch(`${API}/api/auth/refresh`, {
-    method: 'POST',
-    credentials: 'include',
-  })
-  if (!response.ok) {
-    accessToken = null
-    return false
+  if (refreshPromise) return refreshPromise
+  refreshPromise = (async () => {
+    const headers = new Headers()
+    const csrfToken = readCookie('helpmate_csrf')
+    if (csrfToken) headers.set('X-CSRF-Token', csrfToken)
+    const response = await fetch(`${API}/api/auth/refresh`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+    })
+    if (!response.ok) {
+      accessToken = null
+      return false
+    }
+    const result = (await response.json()) as AuthResult
+    accessToken = result.access_token
+    return true
+  })()
+  try {
+    return await refreshPromise
+  } finally {
+    refreshPromise = null
   }
-  const result = (await response.json()) as AuthResult
-  accessToken = result.access_token
-  return true
 }
 
 export async function authApi<T>(
@@ -83,6 +108,10 @@ export async function authApi<T>(
   async function send(includeAccessToken: boolean): Promise<Response> {
     const headers = new Headers(options.headers)
     headers.set('Content-Type', 'application/json')
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes((options.method || 'GET').toUpperCase())) {
+      const csrfToken = readCookie('helpmate_csrf')
+      if (csrfToken) headers.set('X-CSRF-Token', csrfToken)
+    }
     if (includeAccessToken && accessToken) {
       headers.set('Authorization', `Bearer ${accessToken}`)
     }
@@ -145,7 +174,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await authApi<{ logged_out: boolean }>('/api/auth/logout', { method: 'POST' })
     } finally {
       accessToken = null
+      activeVoiceSessionToken = null
+      refreshPromise = null
       setUser(null)
+    }
+  }, [])
+
+  const setVoiceSession = useCallback((sessionToken: string) => {
+    activeVoiceSessionToken = sessionToken
+  }, [])
+
+  const revokeVoiceSession = useCallback(async () => {
+    if (!activeVoiceSessionToken) return
+    const sessionToken = activeVoiceSessionToken
+    try {
+      await authApi<{ revoked: boolean }>('/api/voice/session/revoke', {
+        method: 'POST',
+        body: JSON.stringify({ session_token: sessionToken }),
+      })
+    } catch {
+      // Network failures must not prevent local logout or leak auth state.
+    } finally {
+      activeVoiceSessionToken = null
     }
   }, [])
 
@@ -157,8 +207,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       register,
       logout,
       refreshAccessToken,
+      setVoiceSession,
+      revokeVoiceSession,
     }),
-    [user, loading, login, register, logout],
+    [user, loading, login, register, logout, setVoiceSession, revokeVoiceSession],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

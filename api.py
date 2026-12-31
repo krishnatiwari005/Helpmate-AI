@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta
 from typing import Literal
 
@@ -16,6 +18,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     Response,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,14 +30,28 @@ from src.voice_agent.auth import (
     LoginInput,
     REFRESH_COOKIE_NAME,
     RegisterInput,
+    RecoveryConfirmInput,
+    RecoveryRequestInput,
+    VerificationConfirmInput,
+    VerificationRequestInput,
     VoiceSessionResult,
+    VoiceSessionBindInput,
+    VoiceSessionRevokeInput,
     CurrentUser,
+    bind_voice_runner_token,
+    confirm_recovery_token,
+    confirm_verification_token,
     issue_voice_session,
+    issue_recovery_token,
+    issue_verification_token,
     login_user,
     register_user,
+    revoke_all_refresh_tokens,
     revoke_refresh_token,
+    revoke_voice_session,
     rotate_refresh_token,
     verify_voice_session,
+    verify_voice_runner_token,
 )
 from src.voice_agent.config import load_local_environment
 from src.voice_agent.database import _connect
@@ -48,6 +65,8 @@ def _configured_origins() -> list[str]:
     configured = os.getenv("HELPMATE_FRONTEND_ORIGINS", "").strip()
     if configured:
         return [origin.strip().rstrip("/") for origin in configured.split(",") if origin.strip()]
+    if os.getenv("RENDER") or os.getenv("VERCEL"):
+        return []
     return ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
@@ -146,26 +165,159 @@ def _normalize_reminder_datetime(value: str) -> str:
 
 
 def _cookie_secure() -> bool:
+    if os.getenv("RENDER") or os.getenv("VERCEL"):
+        return True
     return os.getenv("HELPMATE_COOKIE_SECURE", "false").strip().casefold() in {
-        "1",
-        "true",
-        "yes",
+        "1", "true", "yes",
     }
+
+
+def _cookie_samesite() -> str:
+    value = os.getenv("HELPMATE_COOKIE_SAMESITE", "lax").strip().lower()
+    return value if value in {"lax", "strict", "none"} else "lax"
+
+
+def _cookie_domain() -> str | None:
+    value = os.getenv("HELPMATE_COOKIE_DOMAIN", "").strip()
+    return value or None
+
+
+def _csrf_cookie_name() -> str:
+    return os.getenv("HELPMATE_CSRF_COOKIE_NAME", "helpmate_csrf")
+
+
+def _csrf_header_name() -> str:
+    return os.getenv("HELPMATE_CSRF_HEADER_NAME", "X-CSRF-Token")
+
+
+def _is_production() -> bool:
+    return bool(os.getenv("RENDER") or os.getenv("VERCEL"))
+
+
+def _validate_origin(request: Request) -> None:
+    if not request.method or request.method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return
+    origin = request.headers.get("origin")
+    referer = request.headers.get("referer")
+    supplied = origin or (referer.rstrip("/") if referer else None)
+    if not supplied:
+        return
+    if supplied.rstrip("/") not in set(_configured_origins()):
+        raise HTTPException(403, "Origin is not allowed.")
+
+
+def _csrf_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def _set_csrf_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=_csrf_cookie_name(),
+        value=token,
+        httponly=False,
+        secure=_cookie_secure(),
+        samesite=_cookie_samesite(),
+        domain=_cookie_domain(),
+        max_age=int(os.getenv("HELPMATE_CSRF_COOKIE_MAX_AGE", str(24 * 60 * 60))),
+        path="/",
+    )
+
+
+def _clear_csrf_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=_csrf_cookie_name(),
+        httponly=False,
+        secure=_cookie_secure(),
+        samesite=_cookie_samesite(),
+        domain=_cookie_domain(),
+        path="/",
+    )
+
+
+def _require_csrf(request: Request) -> None:
+    _validate_origin(request)
+    cookie = request.cookies.get(_csrf_cookie_name())
+    header_name = _csrf_header_name()
+    supplied = request.headers.get(header_name)
+    if not cookie or not supplied or not secrets.compare_digest(cookie, supplied):
+        raise HTTPException(403, "CSRF validation failed.")
+
+
+class InMemoryRateLimiter:
+    def __init__(self) -> None:
+        self._events: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()
+
+    def allow(self, key: str, limit: int, window_seconds: int) -> bool:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            events = [timestamp for timestamp in self._events.get(key, []) if timestamp > cutoff]
+            if len(events) >= limit:
+                self._events[key] = events
+                return False
+            events.append(now)
+            self._events[key] = events
+            return True
+
+
+_rate_limiter = InMemoryRateLimiter()
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    if request.client:
+        return request.client.host
+    return "unknown"
+
+
+def _check_rate_limit(
+    request: Request,
+    endpoint: str,
+    limit_name: str,
+    default_limit: int,
+    default_window: int,
+    account: str = "",
+) -> None:
+    try:
+        limit = max(1, int(os.getenv(limit_name, str(default_limit))))
+    except ValueError:
+        limit = default_limit
+    window_seconds = default_window
+    key = f"{endpoint}:{_client_ip(request)}:{account.strip().lower()}"
+    if not _rate_limiter.allow(key, limit, window_seconds):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please try again later.",
+        )
 
 
 def _set_refresh_cookie(
     response: Response,
     refresh_token: str,
 ) -> None:
+    if _cookie_samesite() == "none" and not _cookie_secure():
+        raise HTTPException(
+            503,
+            "Secure cookies are required when SameSite=None.",
+        )
     response.set_cookie(
         key=REFRESH_COOKIE_NAME,
         value=refresh_token,
         httponly=True,
         secure=_cookie_secure(),
-        samesite="lax",
+        samesite=_cookie_samesite(),
+        domain=_cookie_domain(),
         max_age=int(os.getenv("HELPMATE_REFRESH_TOKEN_COOKIE_MAX_AGE", str(7 * 24 * 60 * 60))),
         path="/api/auth",
     )
+    _set_csrf_cookie(response, _csrf_token())
 
 
 def _clear_refresh_cookie(response: Response) -> None:
@@ -173,20 +325,39 @@ def _clear_refresh_cookie(response: Response) -> None:
         key=REFRESH_COOKIE_NAME,
         httponly=True,
         secure=_cookie_secure(),
-        samesite="lax",
+        samesite=_cookie_samesite(),
+        domain=_cookie_domain(),
         path="/api/auth",
     )
 
 
 @app.post("/api/auth/register", status_code=201)
-def auth_register(payload: RegisterInput, response: Response):
+def auth_register(request: Request, payload: RegisterInput, response: Response):
+    _validate_origin(request)
+    _check_rate_limit(
+        request,
+        "register",
+        "HELPMATE_REGISTER_RATE_LIMIT",
+        5,
+        3600,
+        "",
+    )
     result, refresh_token, _ = register_user(payload)
     _set_refresh_cookie(response, refresh_token)
     return result
 
 
 @app.post("/api/auth/login")
-def auth_login(payload: LoginInput, response: Response):
+def auth_login(request: Request, payload: LoginInput, response: Response):
+    _validate_origin(request)
+    _check_rate_limit(
+        request,
+        "login",
+        "HELPMATE_LOGIN_RATE_LIMIT",
+        10,
+        60,
+        payload.email,
+    )
     result, refresh_token, _ = login_user(payload)
     _set_refresh_cookie(response, refresh_token)
     return result
@@ -194,9 +365,18 @@ def auth_login(payload: LoginInput, response: Response):
 
 @app.post("/api/auth/refresh")
 def auth_refresh(
+    request: Request,
     response: Response,
     refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
 ):
+    _check_rate_limit(
+        request,
+        "refresh",
+        "HELPMATE_REFRESH_RATE_LIMIT",
+        20,
+        60,
+    )
+    _require_csrf(request)
     if not refresh_token:
         raise HTTPException(401, "Refresh session is required.")
     result, new_refresh_token, _ = rotate_refresh_token(refresh_token)
@@ -206,12 +386,17 @@ def auth_refresh(
 
 @app.post("/api/auth/logout")
 def auth_logout(
+    request: Request,
     response: Response,
+    user: CurrentUser,
     refresh_token: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
 ):
+    _require_csrf(request)
     if refresh_token:
         revoke_refresh_token(refresh_token)
+    revoke_all_refresh_tokens(user.id)
     _clear_refresh_cookie(response)
+    _clear_csrf_cookie(response)
     return {"logged_out": True}
 
 
@@ -220,9 +405,57 @@ def auth_me(user: CurrentUser):
     return user
 
 
+@app.post("/api/auth/verify/request")
+def auth_verification_request(payload: VerificationRequestInput) -> dict[str, bool]:
+    with _connect() as connection:
+        row = connection.execute(
+            "SELECT id FROM users WHERE email = ?",
+            (payload.email.strip().lower(),),
+        ).fetchone()
+    if row is not None:
+        issue_verification_token(int(row["id"]))
+    return {"accepted": True}
+
+
+@app.post("/api/auth/verify/confirm")
+def auth_verification_confirm(payload: VerificationConfirmInput) -> dict[str, bool]:
+    confirm_verification_token(payload.token)
+    return {"verified": True}
+
+
+@app.post("/api/auth/recovery/request")
+def auth_recovery_request(payload: RecoveryRequestInput) -> dict[str, bool]:
+    issue_recovery_token(payload.email)
+    return {"accepted": True}
+
+
+@app.post("/api/auth/recovery/confirm")
+def auth_recovery_confirm(payload: RecoveryConfirmInput) -> dict[str, bool]:
+    confirm_recovery_token(payload.token, payload.new_password)
+    return {"recovered": True}
+
+
 @app.post("/api/voice/session")
 def create_voice_session(user: CurrentUser) -> VoiceSessionResult:
     return issue_voice_session(user.id)
+
+
+@app.post("/api/voice/session/bind")
+def bind_voice_session(
+    payload: VoiceSessionBindInput,
+    user: CurrentUser,
+) -> dict[str, bool]:
+    bind_voice_runner_token(user.id, payload.session_token, payload.runner_token)
+    return {"bound": True}
+
+
+@app.post("/api/voice/session/revoke")
+def revoke_voice_session_endpoint(
+    payload: VoiceSessionRevokeInput,
+    user: CurrentUser,
+) -> dict[str, bool]:
+    revoke_voice_session(user.id, payload.session_token)
+    return {"revoked": True}
 
 
 @app.get("/api/health")
@@ -536,7 +769,14 @@ def require_service_token(
 def require_voice_scope(
     x_helpmate_session_token: str | None = Header(default=None),
 ) -> int:
-    return verify_voice_session(x_helpmate_session_token or "")
+    token = x_helpmate_session_token or ""
+    try:
+        return verify_voice_runner_token(token)
+    except HTTPException as runner_error:
+        try:
+            return verify_voice_session(token)
+        except HTTPException:
+            raise runner_error
 
 
 internal_router = APIRouter(

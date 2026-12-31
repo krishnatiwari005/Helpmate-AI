@@ -33,7 +33,9 @@ from .tools import (
 def extract_voice_session_token(runner_args: RunnerArguments) -> str | None:
     body = getattr(runner_args, "body", None)
     if isinstance(body, dict):
-        session_token = body.get("helpmate_session_token")
+        session_token = body.get("helpmate_runner_token")
+        if not isinstance(session_token, str):
+            session_token = body.get("helpmate_session_token")
         if isinstance(session_token, str) and session_token.strip():
             return session_token.strip()
 
@@ -41,6 +43,9 @@ def extract_voice_session_token(runner_args: RunnerArguments) -> str | None:
     websocket_url = getattr(websocket, "url", None)
     query = getattr(websocket_url, "query", "")
     if isinstance(query, str):
+        runner_values = parse_qs(query).get("token", [])
+        if runner_values:
+            return runner_values[0].strip() or None
         values = parse_qs(query).get("helpmate_session_token", [])
         if values:
             return values[0].strip() or None

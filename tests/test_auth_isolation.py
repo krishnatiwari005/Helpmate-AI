@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import httpx
 import jwt
+from fastapi import HTTPException
 
 import api
 from src.voice_agent.agent import extract_voice_session_token
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 
 class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        api._rate_limiter.reset()
         self.temp_dir = tempfile.TemporaryDirectory()
         self.environment = patch.dict(
             os.environ,
@@ -26,6 +28,10 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
                 "HELPMATE_ACCESS_TOKEN_EXPIRE_MINUTES": "15",
                 "HELPMATE_REFRESH_TOKEN_EXPIRE_DAYS": "7",
                 "HELPMATE_COOKIE_SECURE": "false",
+                "HELPMATE_COOKIE_SAMESITE": "lax",
+                "HELPMATE_LOGIN_RATE_LIMIT": "100",
+                "HELPMATE_REGISTER_RATE_LIMIT": "100",
+                "HELPMATE_REFRESH_RATE_LIMIT": "100",
             },
         )
         self.environment.start()
@@ -41,7 +47,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_extract_voice_session_token_from_plain_websocket_query(self) -> None:
         websocket_url = SimpleNamespace(
-            query="helpmate_session_token=session-value"
+            query="token=runner-value"
         )
         runner_args = SimpleNamespace(
             body=None,
@@ -49,8 +55,16 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             extract_voice_session_token(runner_args),
-            "session-value",
+            "runner-value",
         )
+
+    def test_missing_voice_runner_token_is_rejected_by_extraction(self) -> None:
+        websocket_url = SimpleNamespace(query="")
+        runner_args = SimpleNamespace(
+            body=None,
+            websocket=SimpleNamespace(url=websocket_url),
+        )
+        self.assertIsNone(extract_voice_session_token(runner_args))
 
     async def register(
         self,
@@ -104,6 +118,8 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         status, registration = await self.register("User A", "refresh@example.com")
         self.assertEqual(status, 201)
         first_refresh = registration.cookies["helpmate_refresh"]
+        csrf = registration.cookies["helpmate_csrf"]
+        access_token = registration.json()["access_token"]
 
         invalid = await self.client.get(
             "/api/auth/me",
@@ -129,29 +145,264 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
 
         first_refresh_response = await self.client.post(
             "/api/auth/refresh",
-            cookies={"helpmate_refresh": first_refresh},
+            cookies={
+                "helpmate_refresh": first_refresh,
+                "helpmate_csrf": csrf,
+            },
+            headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(first_refresh_response.status_code, 200)
         second_refresh = first_refresh_response.cookies["helpmate_refresh"]
+        second_csrf = first_refresh_response.cookies["helpmate_csrf"]
 
         reused = await self.client.post(
             "/api/auth/refresh",
-            cookies={"helpmate_refresh": first_refresh},
+            cookies={
+                "helpmate_refresh": first_refresh,
+                "helpmate_csrf": second_csrf,
+            },
+            headers={"X-CSRF-Token": second_csrf},
         )
         self.assertEqual(reused.status_code, 401)
 
         logout = await self.client.post(
             "/api/auth/logout",
-            cookies={"helpmate_refresh": second_refresh},
+            cookies={
+                "helpmate_refresh": second_refresh,
+                "helpmate_csrf": second_csrf,
+            },
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "X-CSRF-Token": second_csrf,
+            },
         )
         self.assertEqual(logout.status_code, 200)
         self.assertTrue(logout.json()["logged_out"])
+        access_after_logout = await self.client.get(
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        self.assertEqual(access_after_logout.status_code, 401)
 
         revoked = await self.client.post(
             "/api/auth/refresh",
-            cookies={"helpmate_refresh": second_refresh},
+            cookies={
+                "helpmate_refresh": second_refresh,
+                "helpmate_csrf": second_csrf,
+            },
+            headers={"X-CSRF-Token": second_csrf},
         )
         self.assertEqual(revoked.status_code, 401)
+
+    async def test_cookie_flags_csrf_origin_and_voice_session_revoke(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "HELPMATE_COOKIE_SECURE": "true",
+                "HELPMATE_COOKIE_SAMESITE": "strict",
+                "HELPMATE_FRONTEND_ORIGINS": "https://app.example.com",
+            },
+        ):
+            status, registration = await self.register("Cookie User", "cookie@example.com")
+            self.assertEqual(status, 201)
+            set_cookie = registration.headers["set-cookie"].lower()
+            self.assertIn("httponly", set_cookie)
+            self.assertIn("secure", set_cookie)
+            self.assertIn("samesite=strict", set_cookie)
+
+            csrf = registration.cookies["helpmate_csrf"]
+            refresh = registration.cookies["helpmate_refresh"]
+            access_token = registration.json()["access_token"]
+
+            rejected_refresh = await self.client.post(
+                "/api/auth/refresh",
+                cookies={"helpmate_refresh": refresh},
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(rejected_refresh.status_code, 403)
+
+            missing_csrf = await self.client.post(
+                "/api/auth/refresh",
+                cookies={"helpmate_refresh": refresh},
+                headers={"Origin": "https://app.example.com"},
+            )
+            self.assertEqual(missing_csrf.status_code, 403)
+
+            valid_csrf = await self.client.post(
+                "/api/auth/refresh",
+                cookies={
+                    "helpmate_refresh": refresh,
+                    "helpmate_csrf": csrf,
+                },
+                headers={
+                    "Origin": "https://app.example.com",
+                    "X-CSRF-Token": csrf,
+                },
+            )
+            self.assertEqual(valid_csrf.status_code, 200)
+
+            voice = await self.client.post(
+                "/api/voice/session",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            self.assertEqual(voice.status_code, 200)
+            session_token = voice.json()["session_token"]
+            bind = await self.client.post(
+                "/api/voice/session/bind",
+                headers={"Authorization": f"Bearer {access_token}"},
+                json={"session_token": session_token, "runner_token": "runner-a"},
+            )
+            self.assertEqual(bind.status_code, 200)
+
+            status_b, registration_b = await self.register("Other Cookie User", "cookie-b@example.com")
+            self.assertEqual(status_b, 201)
+            access_token_b = registration_b.json()["access_token"]
+            cross_revoke = await self.client.post(
+                "/api/voice/session/revoke",
+                headers={"Authorization": f"Bearer {access_token_b}"},
+                json={"session_token": session_token},
+            )
+            self.assertEqual(cross_revoke.status_code, 404)
+            internal = await self.client.get(
+                "/internal/tasks",
+                headers={
+                    "X-Helpmate-Service-Token": "test-service-token",
+                    "X-Helpmate-Session-Token": "runner-a",
+                },
+            )
+            self.assertEqual(internal.status_code, 200)
+            invalid_runner = await self.client.get(
+                "/internal/tasks",
+                headers={
+                    "X-Helpmate-Service-Token": "test-service-token",
+                    "X-Helpmate-Session-Token": "invalid-runner",
+                },
+            )
+            self.assertEqual(invalid_runner.status_code, 401)
+
+            revoke = await self.client.post(
+                "/api/voice/session/revoke",
+                headers={"Authorization": f"Bearer {access_token}"},
+                json={"session_token": session_token},
+            )
+            self.assertEqual(revoke.status_code, 200)
+            revoked = await self.client.get(
+                "/internal/tasks",
+                headers={
+                    "X-Helpmate-Service-Token": "test-service-token",
+                    "X-Helpmate-Session-Token": "runner-a",
+                },
+            )
+            self.assertEqual(revoked.status_code, 401)
+
+    async def test_recovery_verification_expiration_and_single_use(self) -> None:
+        status, registration = await self.register("Recovery User", "recovery@example.com")
+        self.assertEqual(status, 201)
+        user_id = registration.json()["user"]["id"]
+        with patch.dict(os.environ, {"HELPMATE_DB_PATH": os.environ["HELPMATE_DB_PATH"]}):
+            from src.voice_agent.auth import (
+                confirm_recovery_token,
+                confirm_verification_token,
+                issue_recovery_token,
+                issue_verification_token,
+                _token_hash,
+            )
+            from src.voice_agent.database import _connect
+            verification = issue_verification_token(user_id)
+            confirm_verification_token(verification)
+            reused_verification = False
+            try:
+                confirm_verification_token(verification)
+            except HTTPException:
+                reused_verification = True
+            self.assertTrue(reused_verification)
+
+            recovery = issue_recovery_token("recovery@example.com")
+            self.assertIsNotNone(recovery)
+            confirm_recovery_token(recovery, "RecoveryPassword123")
+            reused_recovery = False
+            try:
+                confirm_recovery_token(recovery, "RecoveryPassword456")
+            except HTTPException:
+                reused_recovery = True
+            self.assertTrue(reused_recovery)
+
+            expired_recovery = issue_recovery_token("recovery@example.com")
+            with _connect() as connection:
+                connection.execute(
+                    "UPDATE account_recovery_tokens SET expires_at = ? "
+                    "WHERE token_hash = ?",
+                    ("2000-01-01T00:00:00+00:00", _token_hash(expired_recovery)),
+                )
+            expired_recovery_rejected = False
+            try:
+                confirm_recovery_token(expired_recovery, "ExpiredRecovery123")
+            except HTTPException:
+                expired_recovery_rejected = True
+            self.assertTrue(expired_recovery_rejected)
+
+            old_access = registration.json()["access_token"]
+            old_access_result = await self.client.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {old_access}"},
+            )
+            self.assertEqual(old_access_result.status_code, 401)
+
+            recovery_response = await self.client.post(
+                "/api/auth/recovery/request",
+                json={"email": "unknown@example.com"},
+            )
+            self.assertEqual(recovery_response.status_code, 200)
+            self.assertEqual(recovery_response.json(), {"accepted": True})
+
+    async def test_login_register_and_refresh_rate_limits(self) -> None:
+        api._rate_limiter.reset()
+        with patch.dict(
+            os.environ,
+            {
+                "HELPMATE_LOGIN_RATE_LIMIT": "1",
+                "HELPMATE_REGISTER_RATE_LIMIT": "1",
+                "HELPMATE_REFRESH_RATE_LIMIT": "1",
+            },
+        ):
+            login_first = await self.client.post(
+                "/api/auth/login",
+                json={"email": "none@example.com", "password": "WrongPassword123"},
+            )
+            login_second = await self.client.post(
+                "/api/auth/login",
+                json={"email": "none@example.com", "password": "WrongPassword123"},
+            )
+            self.assertEqual(login_first.status_code, 401)
+            self.assertEqual(login_second.status_code, 429)
+
+            register_first = await self.register("Limit A", "limit-a@example.com")
+            register_second = await self.register("Limit B", "limit-b@example.com")
+            self.assertEqual(register_first[0], 201)
+            self.assertEqual(register_second[0], 429)
+
+            api._rate_limiter.reset()
+            refresh = await self.register("Limit C", "limit-c@example.com")
+            csrf = refresh[1].cookies["helpmate_csrf"]
+            cookie = refresh[1].cookies["helpmate_refresh"]
+            first_refresh = await self.client.post(
+                "/api/auth/refresh",
+                cookies={
+                    "helpmate_refresh": cookie,
+                    "helpmate_csrf": csrf,
+                },
+                headers={"X-CSRF-Token": csrf},
+            )
+            self.assertEqual(first_refresh.status_code, 200)
+            second_refresh = await self.client.post(
+                "/api/auth/refresh",
+                cookies={
+                    "helpmate_refresh": first_refresh.cookies["helpmate_refresh"],
+                    "helpmate_csrf": first_refresh.cookies["helpmate_csrf"],
+                },
+                headers={"X-CSRF-Token": first_refresh.cookies["helpmate_csrf"]},
+            )
+            self.assertEqual(second_refresh.status_code, 429)
 
     async def test_task_reminder_note_history_and_history_isolation(self) -> None:
         _, response_a = await self.register("User A", "a@example.com")

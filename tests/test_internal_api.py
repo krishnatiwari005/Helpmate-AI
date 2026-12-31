@@ -24,6 +24,7 @@ class ToolParams:
 
 class InternalApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        api._rate_limiter.reset()
         self.temp_dir = tempfile.TemporaryDirectory()
         self.environment = patch.dict(
             os.environ,

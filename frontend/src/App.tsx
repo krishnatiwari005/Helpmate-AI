@@ -23,10 +23,16 @@ const PIPECAT_START_URL =
 const navItems: Page[] = ['Home', 'AI Assistant', 'My Tasks', 'Reminders', 'My Notes', 'History', 'Settings']
 
 export default function App() {
-  const { user, loading, login, register, logout } = useAuth()
+  const { user, loading, login, register, logout, revokeVoiceSession } = useAuth()
   if (loading) return <div className="auth-screen"><div className="auth-card"><p>Loading HelpMate...</p></div></div>
   if (!user) return <AuthScreen onLogin={login} onRegister={register} />
-  return <DashboardApp user={user} onLogout={logout} />
+  return <DashboardApp
+    user={user}
+    onLogout={async () => {
+      await revokeVoiceSession()
+      await logout()
+    }}
+  />
 }
 
 function AuthScreen({
@@ -222,6 +228,7 @@ function Home({ name, tasks, reminders, notes, setPage }: { name: string; tasks:
 }
 
 function Assistant({ refresh }: { refresh: () => Promise<void> }) {
+  const { setVoiceSession, revokeVoiceSession } = useAuth()
   const client = useMemo(() => new PipecatClient({
     transport: new WebSocketTransport(),
     enableMic: true,
@@ -230,12 +237,27 @@ function Assistant({ refresh }: { refresh: () => Promise<void> }) {
 
   return (
     <PipecatClientProvider client={client}>
-      <AssistantSession client={client} refresh={refresh} />
+      <AssistantSession
+        client={client}
+        refresh={refresh}
+        setVoiceSession={setVoiceSession}
+        revokeVoiceSession={revokeVoiceSession}
+      />
     </PipecatClientProvider>
   )
 }
 
-function AssistantSession({ client, refresh }: { client: PipecatClient; refresh: () => Promise<void> }) {
+function AssistantSession({
+  client,
+  refresh,
+  setVoiceSession,
+  revokeVoiceSession,
+}: {
+  client: PipecatClient
+  refresh: () => Promise<void>
+  setVoiceSession: (sessionToken: string) => void
+  revokeVoiceSession: () => Promise<void>
+}) {
   const transportState = usePipecatClientTransportState()
   const { enableMic, isMicEnabled } = usePipecatClientMicControl()
   const handleMessageUpdated = useCallback((message: ConversationMessage) => {
@@ -256,8 +278,9 @@ function AssistantSession({ client, refresh }: { client: PipecatClient; refresh:
 
   useEffect(() => () => {
     connectionAttempt.current += 1
+    void revokeVoiceSession()
     void client.disconnect()
-  }, [client])
+  }, [client, revokeVoiceSession])
 
   useEffect(() => {
     if (!connected) return
@@ -288,7 +311,16 @@ function AssistantSession({ client, refresh }: { client: PipecatClient; refresh:
         },
       })
       if (attempt !== connectionAttempt.current) return
-      const connectParams = websocketConnectionParams(response, voiceSession.session_token)
+      const runnerToken = websocketRunnerToken(response)
+      await api<{ bound: boolean }>('/api/voice/session/bind', {
+        method: 'POST',
+        body: JSON.stringify({
+          session_token: voiceSession.session_token,
+          runner_token: runnerToken,
+        }),
+      })
+      setVoiceSession(voiceSession.session_token)
+      const connectParams = websocketConnectionParams(response)
       await client.connect(connectParams)
       if (attempt !== connectionAttempt.current) {
         await client.disconnect()
@@ -330,6 +362,7 @@ function AssistantSession({ client, refresh }: { client: PipecatClient; refresh:
     connectionAttempt.current += 1
     connectionInProgress.current = false
     setConnecting(false)
+    await revokeVoiceSession()
     await client.disconnect()
   }
 
@@ -428,12 +461,18 @@ function AssistantSession({ client, refresh }: { client: PipecatClient; refresh:
   )
 }
 
-function websocketConnectionParams(response: unknown, voiceSessionToken: string): { wsUrl: string } {
+function websocketRunnerToken(response: unknown): string {
+  if (!response || typeof response !== 'object' || !('token' in response) || typeof response.token !== 'string' || !response.token) {
+    throw new Error('The Pipecat runner did not return a WebSocket session token.')
+  }
+  return response.token
+}
+
+function websocketConnectionParams(response: unknown): { wsUrl: string } {
   if (!response || typeof response !== 'object' || !('wsUrl' in response) || typeof response.wsUrl !== 'string') {
     throw new Error('The Pipecat runner did not return a WebSocket URL.')
   }
   const socketUrl = new URL(response.wsUrl)
-  socketUrl.searchParams.set('helpmate_session_token', voiceSessionToken)
   if ('token' in response && typeof response.token === 'string' && response.token) {
     socketUrl.searchParams.set('token', response.token)
   }

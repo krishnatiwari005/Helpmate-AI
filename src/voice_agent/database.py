@@ -33,6 +33,8 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                 name TEXT NOT NULL,
                 email TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
+                email_verified INTEGER NOT NULL DEFAULT 1,
+                access_session_version INTEGER NOT NULL DEFAULT 0,
                 is_active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -50,8 +52,27 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 session_token_hash TEXT NOT NULL UNIQUE,
+                runner_token_hash TEXT,
                 expires_at TEXT NOT NULL,
                 revoked_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS email_verification_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                expires_at TEXT NOT NULL,
+                used_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS account_recovery_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                expires_at TEXT NOT NULL,
+                used_at TEXT,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY(user_id) REFERENCES users(id)
             );
@@ -105,6 +126,28 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
             if "user_id" not in columns:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN user_id INTEGER")
 
+        user_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "email_verified" not in user_columns:
+            connection.execute(
+                "ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1"
+            )
+        if "access_session_version" not in user_columns:
+            connection.execute(
+                "ALTER TABLE users ADD COLUMN access_session_version INTEGER NOT NULL DEFAULT 0"
+            )
+
+        voice_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(voice_sessions)").fetchall()
+        }
+        if "runner_token_hash" not in voice_columns:
+            connection.execute(
+                "ALTER TABLE voice_sessions ADD COLUMN runner_token_hash TEXT"
+            )
+
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_user_id ON tasks(user_id)"
         )
@@ -128,6 +171,10 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_voice_sessions_user_id "
             "ON voice_sessions(user_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_voice_sessions_runner_hash "
+            "ON voice_sessions(runner_token_hash)"
         )
         yield connection
         connection.commit()
