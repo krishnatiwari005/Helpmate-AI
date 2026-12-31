@@ -1,28 +1,37 @@
 from __future__ import annotations
 
 import os
-import tempfile
+import asyncio
 import unittest
-from pathlib import Path
 from unittest.mock import patch
+from datetime import timedelta
 
 import httpx
 import jwt
 from fastapi import HTTPException
+from sqlalchemy import select
 
 import api
 from src.voice_agent.agent import extract_voice_session_token
+from src.voice_agent.database import get_session_factory, reset_database
+from src.voice_agent.db_models import AccountRecoveryToken, RefreshToken
+from tests.postgres_test_utils import (
+    create_temp_schema,
+    database_url_for_schema,
+    drop_temp_schema,
+)
 from types import SimpleNamespace
 
 
 class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         api._rate_limiter.reset()
-        self.temp_dir = tempfile.TemporaryDirectory()
+        self.schema = create_temp_schema()
         self.environment = patch.dict(
             os.environ,
             {
-                "HELPMATE_DB_PATH": str(Path(self.temp_dir.name) / "auth-test.db"),
+                "DATABASE_URL": database_url_for_schema(self.schema),
+                "HELPMATE_TEST_SCHEMA": self.schema,
                 "HELPMATE_JWT_SECRET": "test-auth-secret-that-is-long-enough",
                 "HELPMATE_SERVICE_TOKEN": "test-service-token",
                 "HELPMATE_ACCESS_TOKEN_EXPIRE_MINUTES": "15",
@@ -35,6 +44,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.environment.start()
+        reset_database()
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api.app),
             base_url="http://testserver",
@@ -42,8 +52,9 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.client.aclose()
+        reset_database()
         self.environment.stop()
-        self.temp_dir.cleanup()
+        drop_temp_schema(self.schema)
 
     def test_extract_voice_session_token_from_plain_websocket_query(self) -> None:
         websocket_url = SimpleNamespace(
@@ -194,6 +205,34 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(revoked.status_code, 401)
 
+    async def test_concurrent_refresh_consumes_token_once(self) -> None:
+        status, registration = await self.register("Concurrent User", "concurrent@example.com")
+        self.assertEqual(status, 201)
+        refresh = registration.cookies["helpmate_refresh"]
+        csrf = registration.cookies["helpmate_csrf"]
+
+        async def rotate() -> httpx.Response:
+            return await self.client.post(
+                "/api/auth/refresh",
+                cookies={"helpmate_refresh": refresh, "helpmate_csrf": csrf},
+                headers={"X-CSRF-Token": csrf},
+            )
+
+        first, second = await asyncio.gather(rotate(), rotate())
+        self.assertEqual(sorted([first.status_code, second.status_code]), [200, 401])
+
+        db = get_session_factory()()
+        try:
+            active_tokens = db.scalars(
+                select(RefreshToken).where(
+                    RefreshToken.user_id == registration.json()["user"]["id"],
+                    RefreshToken.revoked_at.is_(None),
+                )
+            ).all()
+            self.assertEqual(len(active_tokens), 1)
+        finally:
+            db.close()
+
     async def test_cookie_flags_csrf_origin_and_voice_session_revoke(self) -> None:
         with patch.dict(
             os.environ,
@@ -299,47 +338,50 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         status, registration = await self.register("Recovery User", "recovery@example.com")
         self.assertEqual(status, 201)
         user_id = registration.json()["user"]["id"]
-        with patch.dict(os.environ, {"HELPMATE_DB_PATH": os.environ["HELPMATE_DB_PATH"]}):
-            from src.voice_agent.auth import (
-                confirm_recovery_token,
-                confirm_verification_token,
-                issue_recovery_token,
-                issue_verification_token,
-                _token_hash,
-            )
-            from src.voice_agent.database import _connect
-            verification = issue_verification_token(user_id)
-            confirm_verification_token(verification)
+        from src.voice_agent.auth import (
+            confirm_recovery_token,
+            confirm_verification_token,
+            issue_recovery_token,
+            issue_verification_token,
+            _token_hash,
+        )
+        db = get_session_factory()()
+        try:
+            verification = issue_verification_token(db, user_id)
+            confirm_verification_token(db, verification)
             reused_verification = False
             try:
-                confirm_verification_token(verification)
+                confirm_verification_token(db, verification)
             except HTTPException:
                 reused_verification = True
             self.assertTrue(reused_verification)
 
-            recovery = issue_recovery_token("recovery@example.com")
+            recovery = issue_recovery_token(db, "recovery@example.com")
             self.assertIsNotNone(recovery)
-            confirm_recovery_token(recovery, "RecoveryPassword123")
+            confirm_recovery_token(db, recovery, "RecoveryPassword123")
             reused_recovery = False
             try:
-                confirm_recovery_token(recovery, "RecoveryPassword456")
+                confirm_recovery_token(db, recovery, "RecoveryPassword456")
             except HTTPException:
                 reused_recovery = True
             self.assertTrue(reused_recovery)
 
-            expired_recovery = issue_recovery_token("recovery@example.com")
-            with _connect() as connection:
-                connection.execute(
-                    "UPDATE account_recovery_tokens SET expires_at = ? "
-                    "WHERE token_hash = ?",
-                    ("2000-01-01T00:00:00+00:00", _token_hash(expired_recovery)),
+            expired_recovery = issue_recovery_token(db, "recovery@example.com")
+            row = db.scalar(
+                select(AccountRecoveryToken).where(
+                    AccountRecoveryToken.token_hash == _token_hash(expired_recovery)
                 )
+            )
+            row.expires_at = row.expires_at - timedelta(days=3650)
+            db.commit()
             expired_recovery_rejected = False
             try:
-                confirm_recovery_token(expired_recovery, "ExpiredRecovery123")
+                confirm_recovery_token(db, expired_recovery, "ExpiredRecovery123")
             except HTTPException:
                 expired_recovery_rejected = True
             self.assertTrue(expired_recovery_rejected)
+        finally:
+            db.close()
 
             old_access = registration.json()["access_token"]
             old_access_result = await self.client.get(
@@ -378,7 +420,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
 
             register_first = await self.register("Limit A", "limit-a@example.com")
             register_second = await self.register("Limit B", "limit-b@example.com")
-            self.assertEqual(register_first[0], 201)
+            self.assertEqual(register_first[0], 201, register_first[1].text)
             self.assertEqual(register_second[0], 429)
 
             api._rate_limiter.reset()
@@ -403,6 +445,62 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
                 headers={"X-CSRF-Token": first_refresh.cookies["helpmate_csrf"]},
             )
             self.assertEqual(second_refresh.status_code, 429)
+
+    async def test_verification_and_recovery_endpoints_are_rate_limited(self) -> None:
+        api._rate_limiter.reset()
+        with patch.dict(
+            os.environ,
+            {
+                "HELPMATE_VERIFY_REQUEST_RATE_LIMIT": "1",
+                "HELPMATE_VERIFY_CONFIRM_RATE_LIMIT": "1",
+                "HELPMATE_RECOVERY_REQUEST_RATE_LIMIT": "1",
+                "HELPMATE_RECOVERY_CONFIRM_RATE_LIMIT": "1",
+            },
+        ):
+            verification_request = {
+                "email": "unknown-rate@example.com",
+            }
+            self.assertEqual(
+                (await self.client.post("/api/auth/verify/request", json=verification_request)).status_code,
+                200,
+            )
+            self.assertEqual(
+                (await self.client.post("/api/auth/verify/request", json=verification_request)).status_code,
+                429,
+            )
+
+            verification_confirm = {"token": "invalid-token"}
+            self.assertEqual(
+                (await self.client.post("/api/auth/verify/confirm", json=verification_confirm)).status_code,
+                400,
+            )
+            self.assertEqual(
+                (await self.client.post("/api/auth/verify/confirm", json=verification_confirm)).status_code,
+                429,
+            )
+
+            recovery_request = {"email": "unknown-rate@example.com"}
+            self.assertEqual(
+                (await self.client.post("/api/auth/recovery/request", json=recovery_request)).status_code,
+                200,
+            )
+            self.assertEqual(
+                (await self.client.post("/api/auth/recovery/request", json=recovery_request)).status_code,
+                429,
+            )
+
+            recovery_confirm = {
+                "token": "invalid-token",
+                "new_password": "ValidPassword123",
+            }
+            self.assertEqual(
+                (await self.client.post("/api/auth/recovery/confirm", json=recovery_confirm)).status_code,
+                400,
+            )
+            self.assertEqual(
+                (await self.client.post("/api/auth/recovery/confirm", json=recovery_confirm)).status_code,
+                429,
+            )
 
     async def test_task_reminder_note_history_and_history_isolation(self) -> None:
         _, response_a = await self.register("User A", "a@example.com")

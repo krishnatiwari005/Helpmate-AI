@@ -1,4 +1,4 @@
-"""Custom FastAPI authentication, refresh-token rotation, and voice sessions."""
+"""Custom FastAPI authentication, PostgreSQL refresh sessions, and voice sessions."""
 
 from __future__ import annotations
 
@@ -11,10 +11,20 @@ from typing import Annotated
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import Cookie, Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from .database import _connect
+from .database import get_db
+from .db_models import (
+    AccountRecoveryToken,
+    EmailVerificationToken,
+    RefreshToken,
+    User,
+    VoiceSession,
+)
 
 password_hasher = PasswordHasher()
 REFRESH_COOKIE_NAME = "helpmate_refresh"
@@ -35,7 +45,7 @@ class UserProfile(BaseModel):
     id: int
     name: str
     email: str
-    email_verified: bool = True
+    email_verified: bool
     is_active: bool
     created_at: str
     updated_at: str
@@ -50,6 +60,32 @@ class AuthResult(BaseModel):
 class VoiceSessionResult(BaseModel):
     session_token: str
     expires_at: str
+
+
+class VoiceSessionBindInput(BaseModel):
+    session_token: str
+    runner_token: str
+
+
+class VoiceSessionRevokeInput(BaseModel):
+    session_token: str
+
+
+class RecoveryRequestInput(BaseModel):
+    email: EmailStr
+
+
+class RecoveryConfirmInput(BaseModel):
+    token: str
+    new_password: str = Field(max_length=128)
+
+
+class VerificationRequestInput(BaseModel):
+    email: EmailStr
+
+
+class VerificationConfirmInput(BaseModel):
+    token: str
 
 
 def _now() -> datetime:
@@ -84,98 +120,80 @@ def _jwt_secret() -> str:
 
 def _access_expire_minutes() -> int:
     try:
-        value = int(os.getenv("HELPMATE_ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
+        return max(1, int(os.getenv("HELPMATE_ACCESS_TOKEN_EXPIRE_MINUTES", "15")))
     except ValueError:
-        value = 15
-    return max(1, value)
+        return 15
 
 
 def _refresh_expire_days() -> int:
     try:
-        value = int(os.getenv("HELPMATE_REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+        return max(1, int(os.getenv("HELPMATE_REFRESH_TOKEN_EXPIRE_DAYS", "7")))
     except ValueError:
-        value = 7
-    return max(1, value)
-
-
-def create_access_token(user_id: int) -> str:
-    now = _now()
-    expires = now + timedelta(minutes=_access_expire_minutes())
-    with _connect() as connection:
-        row = connection.execute(
-            "SELECT access_session_version FROM users WHERE id = ?",
-            (user_id,),
-        ).fetchone()
-    session_version = int(row["access_session_version"]) if row is not None else 0
-    return jwt.encode(
-        {
-            "sub": str(user_id),
-            "type": "access",
-            "ver": session_version,
-            "iat": now,
-            "exp": expires,
-        },
-        _jwt_secret(),
-        algorithm="HS256",
-    )
+        return 7
 
 
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _profile_from_row(row) -> UserProfile:
+def _profile(user: User) -> UserProfile:
     return UserProfile(
-        id=row["id"],
-        name=row["name"],
-        email=row["email"],
-        email_verified=bool(row["email_verified"]) if "email_verified" in row.keys() else True,
-        is_active=bool(row["is_active"]),
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
+        id=user.id,
+        name=user.name,
+        email=user.email,
+        email_verified=user.email_verified,
+        is_active=user.is_active,
+        created_at=user.created_at.isoformat(timespec="seconds"),
+        updated_at=user.updated_at.isoformat(timespec="seconds"),
     )
 
 
-def register_user(payload: RegisterInput) -> tuple[AuthResult, str, datetime]:
+def create_access_token(db: Session, user_id: int) -> str:
+    now = _now()
+    user = db.get(User, user_id)
+    session_version = user.access_session_version if user is not None else 0
+    return jwt.encode(
+        {
+            "sub": str(user_id),
+            "type": "access",
+            "ver": session_version,
+            "iat": now,
+            "exp": now + timedelta(minutes=_access_expire_minutes()),
+        },
+        _jwt_secret(),
+        algorithm="HS256",
+    )
+
+
+def register_user(db: Session, payload: RegisterInput) -> tuple[AuthResult, str, datetime]:
     validate_password(payload.password)
     email = normalize_email(payload.email)
     name = payload.name.strip()
     if not name:
         raise HTTPException(400, "Name is required.")
-
     now = _now()
-    now_text = _iso(now)
-    password_hash = password_hasher.hash(payload.password)
-    with _connect() as connection:
-        try:
-            cursor = connection.execute(
-                """
-                INSERT INTO users
-                    (name, email, password_hash, email_verified,
-                     access_session_version, is_active, created_at, updated_at)
-                VALUES (?, ?, ?, 0, 0, 1, ?, ?)
-                """,
-                (name, email, password_hash, now_text, now_text),
-            )
-            user_id = cursor.lastrowid
-        except Exception as exc:
-            if "UNIQUE" in str(exc).upper():
-                raise HTTPException(409, "An account with this email already exists.") from exc
-            raise
-        row = connection.execute(
-            "SELECT id, name, email, email_verified, access_session_version, "
-            "is_active, created_at, updated_at "
-            "FROM users WHERE id = ?",
-            (user_id,),
-        ).fetchone()
-
-    issue_verification_token(row["id"])
-    refresh_token, refresh_expires = issue_refresh_token(row["id"])
+    user = User(
+        name=name,
+        email=email,
+        password_hash=password_hasher.hash(payload.password),
+        email_verified=False,
+        access_session_version=0,
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(user)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "An account with this email already exists.") from exc
+    issue_verification_token(db, user.id)
+    refresh_token, refresh_expires = issue_refresh_token(db, user.id)
+    db.commit()
+    db.refresh(user)
     return (
-        AuthResult(
-            access_token=create_access_token(row["id"]),
-            user=_profile_from_row(row),
-        ),
+        AuthResult(access_token=create_access_token(db, user.id), user=_profile(user)),
         refresh_token,
         refresh_expires,
     )
@@ -188,141 +206,107 @@ def verify_password(password_hash: str, password: str) -> bool:
         return False
 
 
-def login_user(payload: LoginInput) -> tuple[AuthResult, str, datetime]:
+def login_user(db: Session, payload: LoginInput) -> tuple[AuthResult, str, datetime]:
     email = normalize_email(payload.email)
-    with _connect() as connection:
-        row = connection.execute(
-            "SELECT id, name, email, password_hash, email_verified, "
-            "access_session_version, is_active, created_at, updated_at "
-            "FROM users WHERE email = ?",
-            (email,),
-        ).fetchone()
-        if row is None or not row["is_active"] or not verify_password(
-            row["password_hash"], payload.password
-        ):
-            raise HTTPException(401, "Invalid email or password.")
-
-    refresh_token, refresh_expires = issue_refresh_token(row["id"])
+    user = db.scalar(select(User).where(User.email == email))
+    if user is None or not user.is_active or not verify_password(user.password_hash, payload.password):
+        raise HTTPException(401, "Invalid email or password.")
+    refresh_token, refresh_expires = issue_refresh_token(db, user.id)
+    db.commit()
     return (
-        AuthResult(
-            access_token=create_access_token(row["id"]),
-            user=_profile_from_row(row),
-        ),
+        AuthResult(access_token=create_access_token(db, user.id), user=_profile(user)),
         refresh_token,
         refresh_expires,
     )
 
 
-def issue_refresh_token(user_id: int) -> tuple[str, datetime]:
+def issue_refresh_token(db: Session, user_id: int) -> tuple[str, datetime]:
     token = secrets.token_urlsafe(48)
-    expires = _now() + timedelta(days=_refresh_expire_days())
     now = _now()
-    with _connect() as connection:
-        connection.execute(
-            """
-            INSERT INTO refresh_tokens
-                (user_id, token_hash, expires_at, revoked_at, created_at)
-            VALUES (?, ?, ?, NULL, ?)
-            """,
-            (user_id, _token_hash(token), _iso(expires), _iso(now)),
+    expires = now + timedelta(days=_refresh_expire_days())
+    db.add(
+        RefreshToken(
+            user_id=user_id,
+            token_hash=_token_hash(token),
+            expires_at=expires,
+            revoked_at=None,
+            created_at=now,
         )
+    )
+    db.flush()
     return token, expires
 
 
-def rotate_refresh_token(refresh_token: str) -> tuple[AuthResult, str, datetime]:
-    token_hash = _token_hash(refresh_token)
+def rotate_refresh_token(
+    db: Session,
+    refresh_token: str,
+) -> tuple[AuthResult, str, datetime]:
     now = _now()
-    with _connect() as connection:
-        row = connection.execute(
-            """
-            SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked_at,
-                   u.name, u.email, u.email_verified, u.access_session_version,
-                   u.is_active, u.created_at, u.updated_at
-            FROM refresh_tokens rt
-            JOIN users u ON u.id = rt.user_id
-            WHERE rt.token_hash = ?
-            """,
-            (token_hash,),
-        ).fetchone()
-        if row is None:
+    token_hash = _token_hash(refresh_token)
+    try:
+        row = db.scalar(
+            select(RefreshToken)
+            .where(RefreshToken.token_hash == token_hash)
+            .with_for_update()
+        )
+        if row is None or row.revoked_at is not None or row.expires_at <= now:
             raise HTTPException(401, "Refresh session is invalid.")
-        if row["revoked_at"] is not None:
-            raise HTTPException(401, "Refresh session is invalid.")
-        try:
-            expires = datetime.fromisoformat(row["expires_at"])
-        except ValueError:
-            expires = now - timedelta(seconds=1)
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
-        if not row["is_active"] or expires <= now:
+        user = db.get(User, row.user_id)
+        if user is None or not user.is_active:
             raise HTTPException(401, "Refresh session is invalid.")
 
-        connection.execute(
-            "UPDATE refresh_tokens SET revoked_at = ? WHERE id = ?",
-            (_iso(now), row["id"]),
-        )
+        row.revoked_at = now
         new_token = secrets.token_urlsafe(48)
         new_expires = now + timedelta(days=_refresh_expire_days())
-        connection.execute(
-            """
-            INSERT INTO refresh_tokens
-                (user_id, token_hash, expires_at, revoked_at, created_at)
-            VALUES (?, ?, ?, NULL, ?)
-            """,
-            (
-                row["user_id"],
-                _token_hash(new_token),
-                _iso(new_expires),
-                _iso(now),
-            ),
+        db.add(
+            RefreshToken(
+                user_id=user.id,
+                token_hash=_token_hash(new_token),
+                expires_at=new_expires,
+                revoked_at=None,
+                created_at=now,
+            )
         )
-
-    profile_row = {
-        "id": row["user_id"],
-        "name": row["name"],
-        "email": row["email"],
-        "email_verified": row["email_verified"],
-        "is_active": row["is_active"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
-    profile = UserProfile(**profile_row)
-    return (
-        AuthResult(
-            access_token=create_access_token(row["user_id"]),
-            user=profile,
-        ),
-        new_token,
-        new_expires,
-    )
+        db.flush()
+        result = AuthResult(
+            access_token=create_access_token(db, user.id), user=_profile(user)
+        )
+        db.commit()
+        return result, new_token, new_expires
+    except Exception:
+        db.rollback()
+        raise
 
 
-def revoke_refresh_token(refresh_token: str) -> None:
+def revoke_refresh_token(db: Session, refresh_token: str) -> None:
     if not refresh_token:
         return
-    with _connect() as connection:
-        connection.execute(
-            "UPDATE refresh_tokens SET revoked_at = ? "
-            "WHERE token_hash = ? AND revoked_at IS NULL",
-            (_iso(_now()), _token_hash(refresh_token)),
-        )
+    row = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == _token_hash(refresh_token))
+    )
+    if row is not None and row.revoked_at is None:
+        row.revoked_at = _now()
+        db.commit()
 
 
-def revoke_all_refresh_tokens(user_id: int) -> None:
-    with _connect() as connection:
-        connection.execute(
-            "UPDATE refresh_tokens SET revoked_at = ? "
-            "WHERE user_id = ? AND revoked_at IS NULL",
-            (_iso(_now()), user_id),
+def revoke_all_refresh_tokens(db: Session, user_id: int) -> None:
+    now = _now()
+    rows = db.scalars(
+        select(RefreshToken).where(
+            RefreshToken.user_id == user_id,
+            RefreshToken.revoked_at.is_(None),
         )
-        connection.execute(
-            "UPDATE users SET access_session_version = access_session_version + 1 "
-            "WHERE id = ?",
-            (user_id,),
-        )
+    ).all()
+    for row in rows:
+        row.revoked_at = now
+    user = db.get(User, user_id)
+    if user is not None:
+        user.access_session_version += 1
+    db.commit()
 
 
 def get_current_user(
+    db: Session = Depends(get_db),
     authorization: Annotated[str | None, Header()] = None,
 ) -> UserProfile:
     if not authorization:
@@ -330,7 +314,6 @@ def get_current_user(
     scheme, separator, token = authorization.partition(" ")
     if not separator or scheme.casefold() != "bearer" or not token.strip():
         raise HTTPException(401, "Authentication is required.")
-
     try:
         payload = jwt.decode(
             token.strip(),
@@ -342,265 +325,215 @@ def get_current_user(
         raise HTTPException(401, "Access token has expired.") from exc
     except jwt.InvalidTokenError as exc:
         raise HTTPException(401, "Invalid access token.") from exc
-
     if payload.get("type") != "access":
         raise HTTPException(401, "Invalid access token.")
     try:
+        user_id = int(payload["sub"])
         token_session_version = int(payload["ver"])
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(401, "Invalid access token.") from exc
-    try:
-        user_id = int(payload["sub"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise HTTPException(401, "Invalid access token.") from exc
-
-    with _connect() as connection:
-        row = connection.execute(
-            "SELECT id, name, email, email_verified, access_session_version, "
-            "is_active, created_at, updated_at "
-            "FROM users WHERE id = ?",
-            (user_id,),
-        ).fetchone()
+    user = db.get(User, user_id)
     if (
-        row is None
-        or not row["is_active"]
-        or int(row["access_session_version"]) != token_session_version
+        user is None
+        or not user.is_active
+        or user.access_session_version != token_session_version
     ):
         raise HTTPException(401, "Authentication is required.")
-    return _profile_from_row(row)
+    return _profile(user)
 
 
 CurrentUser = Annotated[UserProfile, Depends(get_current_user)]
 
 
-def issue_voice_session(user_id: int) -> VoiceSessionResult:
+def issue_voice_session(db: Session, user_id: int) -> VoiceSessionResult:
     token = secrets.token_urlsafe(48)
     now = _now()
     expires = now + timedelta(minutes=30)
-    with _connect() as connection:
-        connection.execute(
-            """
-            INSERT INTO voice_sessions
-                (user_id, session_token_hash, expires_at, revoked_at, created_at)
-            VALUES (?, ?, ?, NULL, ?)
-            """,
-            (user_id, _token_hash(token), _iso(expires), _iso(now)),
+    db.add(
+        VoiceSession(
+            user_id=user_id,
+            session_token_hash=_token_hash(token),
+            runner_token_hash=None,
+            expires_at=expires,
+            revoked_at=None,
+            created_at=now,
         )
+    )
+    db.commit()
     return VoiceSessionResult(session_token=token, expires_at=_iso(expires))
 
 
-def verify_voice_session(token: str) -> int:
+def verify_voice_session(db: Session, token: str) -> int:
     if not token:
         raise HTTPException(401, "Valid voice session credentials are required.")
     now = _now()
-    with _connect() as connection:
-        row = connection.execute(
-            """
-            SELECT vs.user_id, vs.expires_at, vs.revoked_at, u.is_active
-            FROM voice_sessions vs
-            JOIN users u ON u.id = vs.user_id
-            WHERE vs.session_token_hash = ?
-            """,
-            (_token_hash(token),),
-        ).fetchone()
-    if row is None or row["revoked_at"] is not None or not row["is_active"]:
+    row = db.scalar(
+        select(VoiceSession).where(VoiceSession.session_token_hash == _token_hash(token))
+    )
+    if row is None or row.revoked_at is not None:
         raise HTTPException(401, "Valid voice session credentials are required.")
-    try:
-        expires = datetime.fromisoformat(row["expires_at"])
-    except ValueError:
-        expires = now - timedelta(seconds=1)
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
-    if expires <= now:
+    user = db.get(User, row.user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(401, "Valid voice session credentials are required.")
+    if row.expires_at <= now:
         raise HTTPException(401, "Voice session credentials have expired.")
-    return int(row["user_id"])
+    return row.user_id
 
 
-class VoiceSessionBindInput(BaseModel):
-    session_token: str
-    runner_token: str
-
-
-class VoiceSessionRevokeInput(BaseModel):
-    session_token: str
-
-
-class RecoveryRequestInput(BaseModel):
-    email: EmailStr
-
-
-class RecoveryConfirmInput(BaseModel):
-    token: str
-    new_password: str = Field(max_length=128)
-
-
-class VerificationRequestInput(BaseModel):
-    email: EmailStr
-
-
-class VerificationConfirmInput(BaseModel):
-    token: str
-
-
-def bind_voice_runner_token(user_id: int, session_token: str, runner_token: str) -> None:
+def bind_voice_runner_token(
+    db: Session,
+    user_id: int,
+    session_token: str,
+    runner_token: str,
+) -> None:
     if not runner_token.strip():
         raise HTTPException(400, "A runner session token is required.")
-    token_hash = _token_hash(session_token)
-    runner_hash = _token_hash(runner_token)
-    with _connect() as connection:
-        row = connection.execute(
-            "SELECT id FROM voice_sessions "
-            "WHERE session_token_hash = ? AND user_id = ? "
-            "AND revoked_at IS NULL",
-            (token_hash, user_id),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(404, "Voice session not found.")
-        connection.execute(
-            "UPDATE voice_sessions SET runner_token_hash = ? WHERE id = ?",
-            (runner_hash, row["id"]),
+    row = db.scalar(
+        select(VoiceSession).where(
+            VoiceSession.session_token_hash == _token_hash(session_token),
+            VoiceSession.user_id == user_id,
+            VoiceSession.revoked_at.is_(None),
         )
+    )
+    if row is None:
+        raise HTTPException(404, "Voice session not found.")
+    row.runner_token_hash = _token_hash(runner_token)
+    db.commit()
 
 
-def revoke_voice_session(user_id: int, session_token: str) -> None:
+def revoke_voice_session(db: Session, user_id: int, session_token: str) -> None:
     if not session_token.strip():
         raise HTTPException(400, "A voice session token is required.")
-    with _connect() as connection:
-        cursor = connection.execute(
-            "UPDATE voice_sessions SET revoked_at = ? "
-            "WHERE session_token_hash = ? AND user_id = ? AND revoked_at IS NULL",
-            (_iso(_now()), _token_hash(session_token), user_id),
+    row = db.scalar(
+        select(VoiceSession).where(
+            VoiceSession.session_token_hash == _token_hash(session_token),
+            VoiceSession.user_id == user_id,
+            VoiceSession.revoked_at.is_(None),
         )
-    if cursor.rowcount == 0:
+    )
+    if row is None:
         raise HTTPException(404, "Voice session not found.")
+    row.revoked_at = _now()
+    db.commit()
 
 
-def verify_voice_runner_token(runner_token: str) -> int:
-    if not runner_token.strip():
+def verify_voice_runner_token(db: Session, runner_token: str) -> int:
+    if not runner_token:
         raise HTTPException(401, "Valid voice session credentials are required.")
     now = _now()
-    with _connect() as connection:
-        row = connection.execute(
-            """
-            SELECT vs.user_id, vs.expires_at, vs.revoked_at, u.is_active
-            FROM voice_sessions vs
-            JOIN users u ON u.id = vs.user_id
-            WHERE vs.runner_token_hash = ?
-            """,
-            (_token_hash(runner_token),),
-        ).fetchone()
-    if row is None or row["revoked_at"] is not None or not row["is_active"]:
+    row = db.scalar(
+        select(VoiceSession).where(
+            VoiceSession.runner_token_hash == _token_hash(runner_token)
+        )
+    )
+    if row is None or row.revoked_at is not None:
         raise HTTPException(401, "Valid voice session credentials are required.")
-    try:
-        expires = datetime.fromisoformat(row["expires_at"])
-    except ValueError:
-        expires = now - timedelta(seconds=1)
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
-    if expires <= now:
+    user = db.get(User, row.user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(401, "Valid voice session credentials are required.")
+    if row.expires_at <= now:
         raise HTTPException(401, "Voice session credentials have expired.")
-    return int(row["user_id"])
+    return row.user_id
 
 
-def issue_verification_token(user_id: int) -> str:
+def issue_verification_token(db: Session, user_id: int) -> str:
     token = secrets.token_urlsafe(32)
     now = _now()
     expires = now + timedelta(hours=24)
-    with _connect() as connection:
-        connection.execute(
-            "DELETE FROM email_verification_tokens WHERE user_id = ? AND used_at IS NULL",
-            (user_id,),
+    for row in db.scalars(
+        select(EmailVerificationToken).where(
+            EmailVerificationToken.user_id == user_id,
+            EmailVerificationToken.used_at.is_(None),
         )
-        connection.execute(
-            """
-            INSERT INTO email_verification_tokens
-                (user_id, token_hash, expires_at, used_at, created_at)
-            VALUES (?, ?, ?, NULL, ?)
-            """,
-            (user_id, _token_hash(token), _iso(expires), _iso(now)),
+    ).all():
+        db.delete(row)
+    db.flush()
+    db.add(
+        EmailVerificationToken(
+            user_id=user_id,
+            token_hash=_token_hash(token),
+            expires_at=expires,
+            used_at=None,
+            created_at=now,
         )
+    )
+    db.flush()
     return token
 
 
-def confirm_verification_token(token: str) -> None:
+def confirm_verification_token(db: Session, token: str) -> None:
     now = _now()
-    with _connect() as connection:
-        row = connection.execute(
-            "SELECT id, user_id, expires_at, used_at "
-            "FROM email_verification_tokens WHERE token_hash = ?",
-            (_token_hash(token),),
-        ).fetchone()
-        if row is None or row["used_at"] is not None:
-            raise HTTPException(400, "Verification token is invalid or already used.")
-        expires = datetime.fromisoformat(row["expires_at"])
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
-        if expires <= now:
-            raise HTTPException(400, "Verification token has expired.")
-        connection.execute(
-            "UPDATE email_verification_tokens SET used_at = ? WHERE id = ?",
-            (_iso(now), row["id"]),
+    row = db.scalar(
+        select(EmailVerificationToken).where(
+            EmailVerificationToken.token_hash == _token_hash(token)
         )
-        connection.execute(
-            "UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?",
-            (_iso(now), row["user_id"]),
-        )
+    )
+    if row is None or row.used_at is not None:
+        raise HTTPException(400, "Verification token is invalid or already used.")
+    if row.expires_at <= now:
+        raise HTTPException(400, "Verification token has expired.")
+    row.used_at = now
+    user = db.get(User, row.user_id)
+    if user is None:
+        raise HTTPException(400, "Verification token is invalid.")
+    user.email_verified = True
+    user.updated_at = now
+    db.commit()
 
 
-def issue_recovery_token(email: str) -> str | None:
-    with _connect() as connection:
-        row = connection.execute(
-            "SELECT id FROM users WHERE email = ?",
-            (normalize_email(email),),
-        ).fetchone()
-        if row is None:
-            return None
-        token = secrets.token_urlsafe(32)
-        now = _now()
-        expires = now + timedelta(minutes=30)
-        connection.execute(
-            "DELETE FROM account_recovery_tokens WHERE user_id = ? AND used_at IS NULL",
-            (row["id"],),
+def issue_recovery_token(db: Session, email: str) -> str | None:
+    user = db.scalar(select(User).where(User.email == normalize_email(email)))
+    if user is None:
+        return None
+    token = secrets.token_urlsafe(32)
+    now = _now()
+    expires = now + timedelta(minutes=30)
+    for row in db.scalars(
+        select(AccountRecoveryToken).where(
+            AccountRecoveryToken.user_id == user.id,
+            AccountRecoveryToken.used_at.is_(None),
         )
-        connection.execute(
-            """
-            INSERT INTO account_recovery_tokens
-                (user_id, token_hash, expires_at, used_at, created_at)
-            VALUES (?, ?, ?, NULL, ?)
-            """,
-            (row["id"], _token_hash(token), _iso(expires), _iso(now)),
+    ).all():
+        db.delete(row)
+    db.flush()
+    db.add(
+        AccountRecoveryToken(
+            user_id=user.id,
+            token_hash=_token_hash(token),
+            expires_at=expires,
+            used_at=None,
+            created_at=now,
         )
-        return token
+    )
+    db.commit()
+    return token
 
 
-def confirm_recovery_token(token: str, new_password: str) -> None:
+def confirm_recovery_token(db: Session, token: str, new_password: str) -> None:
     validate_password(new_password)
     now = _now()
-    with _connect() as connection:
-        row = connection.execute(
-            "SELECT id, user_id, expires_at, used_at "
-            "FROM account_recovery_tokens WHERE token_hash = ?",
-            (_token_hash(token),),
-        ).fetchone()
-        if row is None or row["used_at"] is not None:
-            raise HTTPException(400, "Recovery token is invalid or already used.")
-        expires = datetime.fromisoformat(row["expires_at"])
-        if expires.tzinfo is None:
-            expires = expires.replace(tzinfo=timezone.utc)
-        if expires <= now:
-            raise HTTPException(400, "Recovery token has expired.")
-        password_hash = password_hasher.hash(new_password)
-        connection.execute(
-            "UPDATE account_recovery_tokens SET used_at = ? WHERE id = ?",
-            (_iso(now), row["id"]),
+    row = db.scalar(
+        select(AccountRecoveryToken).where(
+            AccountRecoveryToken.token_hash == _token_hash(token)
         )
-        connection.execute(
-            "UPDATE users SET password_hash = ?, access_session_version = "
-            "access_session_version + 1, updated_at = ? WHERE id = ?",
-            (password_hash, _iso(now), row["user_id"]),
+    )
+    if row is None or row.used_at is not None:
+        raise HTTPException(400, "Recovery token is invalid or already used.")
+    if row.expires_at <= now:
+        raise HTTPException(400, "Recovery token has expired.")
+    user = db.get(User, row.user_id)
+    if user is None:
+        raise HTTPException(400, "Recovery token is invalid.")
+    row.used_at = now
+    user.password_hash = password_hasher.hash(new_password)
+    user.access_session_version += 1
+    user.updated_at = now
+    refresh_rows = db.scalars(
+        select(RefreshToken).where(
+            RefreshToken.user_id == user.id,
+            RefreshToken.revoked_at.is_(None),
         )
-        connection.execute(
-            "UPDATE refresh_tokens SET revoked_at = ? "
-            "WHERE user_id = ? AND revoked_at IS NULL",
-            (_iso(now), row["user_id"]),
-        )
+    ).all()
+    for refresh_row in refresh_rows:
+        refresh_row.revoked_at = now
+    db.commit()

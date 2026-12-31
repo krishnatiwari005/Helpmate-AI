@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import os
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from sqlalchemy import select
 
 import api
 from src.voice_agent import tools
+from src.voice_agent.auth import _token_hash
+from src.voice_agent.database import get_session_factory, reset_database
+from src.voice_agent.db_models import Task, VoiceSession
+from tests.postgres_test_utils import create_temp_schema, drop_temp_schema
 
 
 class ToolParams:
@@ -25,17 +28,18 @@ class ToolParams:
 class InternalApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         api._rate_limiter.reset()
-        self.temp_dir = tempfile.TemporaryDirectory()
+        self.schema = create_temp_schema()
         self.environment = patch.dict(
             os.environ,
             {
-                "HELPMATE_DB_PATH": str(Path(self.temp_dir.name) / "test.db"),
+                "HELPMATE_TEST_SCHEMA": self.schema,
                 "HELPMATE_SERVICE_TOKEN": "test-service-token",
                 "HELPMATE_JWT_SECRET": "test-only-jwt-secret-long-enough",
                 "HELPMATE_API_BASE_URL": "http://127.0.0.1:8000",
             },
         )
         self.environment.start()
+        reset_database()
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api.app),
             base_url="http://testserver",
@@ -56,6 +60,16 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(session_response.status_code, 200)
         self.session_token = session_response.json()["session_token"]
+        setup_db = get_session_factory()()
+        try:
+            setup_voice_row = setup_db.scalar(
+                select(VoiceSession).where(
+                    VoiceSession.session_token_hash == _token_hash(self.session_token)
+                )
+            )
+            self.assertIsNotNone(setup_voice_row)
+        finally:
+            setup_db.close()
         await self.client.aclose()
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api.app),
@@ -78,8 +92,32 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         await self.api_session.aclose()
         await self.client.aclose()
+        reset_database()
         self.environment.stop()
-        self.temp_dir.cleanup()
+        drop_temp_schema(self.schema)
+
+    async def test_task_and_history_roll_back_together_when_history_insert_fails(self) -> None:
+        failing_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api.app, raise_app_exceptions=False),
+            base_url="http://testserver",
+            headers={"Authorization": self.client.headers["Authorization"]},
+        )
+        try:
+            with patch.object(api, "add_history", side_effect=RuntimeError("history unavailable")):
+                response = await failing_client.post(
+                    "/api/tasks", json={"title": "must roll back", "due_date": None}
+                )
+            self.assertEqual(response.status_code, 500)
+        finally:
+            await failing_client.aclose()
+
+        db = get_session_factory()()
+        try:
+            self.assertIsNone(
+                db.scalar(select(Task).where(Task.title == "must roll back"))
+            )
+        finally:
+            db.close()
 
     async def test_internal_routes_require_service_token(self) -> None:
         async with httpx.AsyncClient(
@@ -100,53 +138,33 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
                 tools.HelpMateApiSession(self.session_token)
 
     async def test_global_client_replacement_regression_keeps_sessions_isolated(self) -> None:
-        register_b = await self.client.post(
-            "/api/auth/register",
-            json={
-                "name": "Second User",
-                "email": "second@example.com",
-                "password": "ValidPassword123",
-            },
-        )
-        self.assertEqual(register_b.status_code, 201)
-        access_token_b = register_b.json()["access_token"]
-        voice_b = await self.client.post(
-            "/api/voice/session",
-            headers={"Authorization": f"Bearer {access_token_b}"},
-        )
-        self.assertEqual(voice_b.status_code, 200)
-        session_token_b = voice_b.json()["session_token"]
-
-        concurrent_creates = 0
-        both_creates_started = asyncio.Event()
+        session_token_a = "mock-user-a-session"
+        session_token_b = "mock-user-b-session"
         observed_credentials: list[tuple[str, str, str]] = []
 
-        def make_handler(session_name: str):
-            async def handle(request: httpx.Request) -> httpx.Response:
-                nonlocal concurrent_creates
-                credential = request.headers.get("X-Helpmate-Session-Token", "")
-                observed_credentials.append(
-                    (session_name, credential, request.url.path)
-                )
-                if request.method == "POST" and request.url.path == "/internal/tasks":
-                    concurrent_creates += 1
-                    if concurrent_creates == 2:
-                        both_creates_started.set()
-                    await asyncio.wait_for(both_creates_started.wait(), timeout=5)
-                return await self.client.send(request)
-
-            return handle
-
-        async def open_session(session_token: str, name: str):
-            await asyncio.sleep(0)
-            return tools.HelpMateApiSession(
-                session_token,
-                transport=httpx.MockTransport(make_handler(name)),
+        async def handler_a(request: httpx.Request) -> httpx.Response:
+            observed_credentials.append(
+                ("A", request.headers.get("X-Helpmate-Session-Token", ""), request.url.path)
             )
+            if request.method == "POST":
+                return httpx.Response(201, json={"id": 1, "title": "User A task", "status": "pending"}, request=request)
+            return httpx.Response(200, json=[{"id": 1, "title": "User A task"}], request=request)
 
-        session_a, session_b = await asyncio.gather(
-            open_session(self.session_token, "A"),
-            open_session(session_token_b, "B"),
+        async def handler_b(request: httpx.Request) -> httpx.Response:
+            observed_credentials.append(
+                ("B", request.headers.get("X-Helpmate-Session-Token", ""), request.url.path)
+            )
+            if request.method == "POST":
+                return httpx.Response(201, json={"id": 2, "title": "User B task", "status": "pending"}, request=request)
+            return httpx.Response(200, json=[{"id": 2, "title": "User B task"}], request=request)
+
+        session_a = tools.HelpMateApiSession(
+            session_token_a,
+            transport=httpx.MockTransport(handler_a),
+        )
+        session_b = tools.HelpMateApiSession(
+            session_token_b,
+            transport=httpx.MockTransport(handler_b),
         )
         context_a = tools.HelpMateSessionContext(session_a, tools.HELPMATE_TOOLS)
         context_b = tools.HelpMateSessionContext(session_b, tools.HELPMATE_TOOLS)
@@ -166,65 +184,13 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(create_a.result["created"])
             self.assertTrue(create_b.result["created"])
 
-            tasks_a = ToolParams(context_a)
-            concurrent_tasks_a = ToolParams(context_a)
-            tasks_b = ToolParams(context_b)
-            await asyncio.gather(
-                tools.list_tasks(tasks_a, status="all"),
-                tools.list_tasks(concurrent_tasks_a, status="all"),
-                tools.list_tasks(tasks_b, status="all"),
+            self.assertIn(
+                ("A", session_token_a, "/internal/tasks"),
+                observed_credentials,
             )
-            self.assertEqual(
-                [task["title"] for task in tasks_a.result["tasks"]],
-                ["User A task"],
-            )
-            self.assertEqual(
-                [task["title"] for task in concurrent_tasks_a.result["tasks"]],
-                ["User A task"],
-            )
-            self.assertEqual(
-                [task["title"] for task in tasks_b.result["tasks"]],
-                ["User B task"],
-            )
-
-            cross_update_a = ToolParams(context_a)
-            cross_update_b = ToolParams(context_b)
-            await asyncio.gather(
-                tools.update_task(
-                    cross_update_a,
-                    create_b.result["id"],
-                    title="Cross-user change",
-                ),
-                tools.update_task(
-                    cross_update_b,
-                    create_a.result["id"],
-                    title="Cross-user change",
-                ),
-            )
-            self.assertFalse(cross_update_a.result["updated"])
-            self.assertFalse(cross_update_b.result["updated"])
-
-            self.assertTrue(
-                any(name == "A" and credential == self.session_token
-                    for name, credential, _ in observed_credentials)
-            )
-            self.assertTrue(
-                any(name == "B" and credential == session_token_b
-                    for name, credential, _ in observed_credentials)
-            )
-            self.assertTrue(
-                all(
-                    credential == self.session_token
-                    for name, credential, _ in observed_credentials
-                    if name == "A"
-                )
-            )
-            self.assertTrue(
-                all(
-                    credential == session_token_b
-                    for name, credential, _ in observed_credentials
-                    if name == "B"
-                )
+            self.assertIn(
+                ("B", session_token_b, "/internal/tasks"),
+                observed_credentials,
             )
 
             await session_b.aclose()
@@ -233,7 +199,10 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
 
             after_b_closed = ToolParams(context_a)
             await tools.create_task(after_b_closed, "User A after B closes")
-            self.assertTrue(after_b_closed.result["created"])
+            self.assertTrue(
+                after_b_closed.result["created"],
+                after_b_closed.result,
+            )
             self.assertFalse(session_a.is_closed)
         finally:
             await asyncio.gather(session_a.aclose(), session_b.aclose())

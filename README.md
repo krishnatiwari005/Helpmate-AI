@@ -22,7 +22,9 @@ voice pipeline with a modern HelpMate AI personal-assistant experience.
 - `main.py`: Pipecat runner entry point and dashboard API command
 - `src/voice_agent/agent.py`: voice pipeline and LLM context
 - `src/voice_agent/tools.py`: Pipecat tool definitions and FastAPI HTTP client
-- `src/voice_agent/database.py`: SQLite persistence used by FastAPI
+- `src/voice_agent/database.py`: PostgreSQL engine and request-scoped SQLAlchemy sessions for FastAPI
+- `src/voice_agent/db_models.py`: SQLAlchemy ORM metadata for application tables
+- `alembic/`: versioned PostgreSQL schema migrations
 - `src/voice_agent/history.py`: activity history
 - `src/voice_agent/knowledge_base.py`: local Markdown search
 - `src/voice_agent/moss_index.py`: MOSS index creation and refresh
@@ -56,7 +58,7 @@ OPENROUTER_LLM_MODEL=openrouter/free
 Optional HelpMate settings:
 
 ```text
-HELPMATE_DB_PATH=
+DATABASE_URL=postgresql+psycopg://user:password@127.0.0.1:5432/helpmate_db
 HELPMATE_KNOWLEDGE_BASE_DIR=
 HELPMATE_API_BASE_URL=http://127.0.0.1:8000
 HELPMATE_SERVICE_TOKEN=
@@ -78,11 +80,20 @@ MOSS_ALPHA=0.8
 HELPMATE_LOGIN_RATE_LIMIT=10
 HELPMATE_REGISTER_RATE_LIMIT=5
 HELPMATE_REFRESH_RATE_LIMIT=20
+HELPMATE_VERIFY_REQUEST_RATE_LIMIT=5
+HELPMATE_VERIFY_CONFIRM_RATE_LIMIT=10
+HELPMATE_RECOVERY_REQUEST_RATE_LIMIT=5
+HELPMATE_RECOVERY_CONFIRM_RATE_LIMIT=10
 ```
 
 Do not commit `.env` or `.env.local`.
-Relative `HELPMATE_DB_PATH` values are resolved from the project directory, so
-starting the backend from a different terminal location still uses the same database.
+Set `DATABASE_URL` to the PostgreSQL connection URL. SQLite is not supported and
+there is no SQLite fallback.
+FastAPI is the only owner of application database operations. SQLAlchemy 2.x
+uses the psycopg 3 driver; Pipecat tools send authenticated HTTP requests to
+FastAPI instead of opening database connections. Keep `DATABASE_URL` in the
+server environment or local `.env`; process environment values take precedence
+over local `.env` defaults.
 Set the same strong `HELPMATE_SERVICE_TOKEN` for the FastAPI and Pipecat processes.
 Pipecat sends it in the `X-Helpmate-Service-Token` header to protected `/internal`
 routes and sends the short-lived voice-session credential in
@@ -92,8 +103,8 @@ calls must use HTTPS outside local development. This token is service-to-service
 authentication, not end-user authentication.
 
 Use a strong server-only `HELPMATE_JWT_SECRET`. Access tokens are held in frontend
-memory and refresh tokens are stored only as cryptographic hashes in SQLite and
-returned to the browser in an HttpOnly cookie.
+memory and refresh tokens are stored only as cryptographic hashes in PostgreSQL
+and returned to the browser in an HttpOnly cookie.
 
 Production deployments should set `HELPMATE_COOKIE_SECURE=true` and
 `HELPMATE_FRONTEND_ORIGINS` to the exact frontend origin(s). Use
@@ -115,6 +126,81 @@ SHA-256 hashes and expire after 24 hours and 30 minutes respectively. The
 application currently has no email-provider integration, so raw tokens are
 not delivered or logged; an SMTP/provider adapter must be added for
 verification and recovery email delivery.
+
+## PostgreSQL setup
+
+PostgreSQL 18 or a compatible PostgreSQL server is required. The application
+uses the existing `helpmate_db` database and `helpmate_app` role. Set
+`DATABASE_URL` in `.env` using the `postgresql+psycopg` or `postgresql` scheme.
+Do not commit the URL or credentials.
+
+### Local Windows setup
+
+Install PostgreSQL for Windows using the official PostgreSQL installer and keep
+the service running. In SQL Shell (`psql`), create a dedicated role and database
+for the application:
+
+```sql
+CREATE ROLE helpmate_app LOGIN;
+\password helpmate_app
+CREATE DATABASE helpmate_db OWNER helpmate_app;
+```
+
+Enter the role password at the interactive prompt. Put the URL in the ignored
+project `.env` file, URL-encoding any reserved characters in the password:
+
+```text
+DATABASE_URL=postgresql+psycopg://helpmate_app:<url-encoded-password>@127.0.0.1:5432/helpmate_db
+```
+
+The application accepts `postgresql+psycopg` URLs and normalizes the plain
+`postgresql` scheme to psycopg 3. Other drivers are rejected.
+
+Apply the fresh initial schema:
+
+```powershell
+uv sync --active
+alembic upgrade head
+```
+
+For a future migration:
+
+```powershell
+alembic revision --autogenerate -m "describe change"
+alembic upgrade head
+```
+
+The application does not run migrations automatically and does not use
+`create_all()`.
+
+### Testing
+
+Run database-independent tests and checks from the project root:
+
+```powershell
+python -m unittest tests.test_database_config
+python -m compileall -q api.py main.py src alembic tests
+python -m pip check
+```
+
+The existing `helpmate_db` database is the only PostgreSQL database used by the
+application and automated PostgreSQL tests. Each integration test run creates a
+uniquely named schema owned by `helpmate_app`, applies Alembic migrations with
+that schema as the connection search path, and removes only that schema during
+cleanup. Test setup verifies the connected database, role, schema, and schema
+owner before database operations. It aborts if any check fails. Automated tests
+never reset or migrate the public application schema.
+
+Run the suite with the normal application `DATABASE_URL` configured for
+`helpmate_app` at `127.0.0.1:5432` and database `helpmate_db`:
+
+```powershell
+python -m unittest discover -s tests
+```
+
+The test role needs permission to create schemas in `helpmate_db`. The
+in-memory rate limiter is process-local and does not share counters between
+application instances.
 
 ## Run
 
