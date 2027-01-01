@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo
 
 from pipecat.frames.frames import TTSSpeakFrame
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
@@ -64,11 +65,17 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     try:
         async with HelpMateApiSession(session_token) as api_session:
-            await verify_voice_session(api_session)
+            session_info = await verify_voice_session(api_session)
             stt = create_groq_stt()
-            current_date = datetime.now().astimezone().date().isoformat()
+            timezone_name = session_info.get("timezone_name")
+            if isinstance(timezone_name, str) and timezone_name:
+                current_date = datetime.now(ZoneInfo(timezone_name)).date().isoformat()
+            else:
+                current_date = datetime.now(UTC).date().isoformat()
             llm = create_openrouter_llm(
-                HELPMATE_SYSTEM_PROMPT.replace("{current_date}", current_date)
+                HELPMATE_SYSTEM_PROMPT.replace("{current_date}", current_date).replace(
+                    "{current_timezone}", timezone_name or "unknown"
+                )
             )
             tts = create_groq_tts()
 

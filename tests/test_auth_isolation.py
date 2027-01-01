@@ -14,7 +14,7 @@ from sqlalchemy import select
 import api
 from src.voice_agent.agent import extract_voice_session_token
 from src.voice_agent.database import get_session_factory, reset_database
-from src.voice_agent.db_models import AccountRecoveryToken, RefreshToken
+from src.voice_agent.db_models import AccountRecoveryToken, RefreshToken, User
 from tests.postgres_test_utils import (
     create_temp_schema,
     database_url_for_schema,
@@ -85,9 +85,29 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
     ) -> tuple[int, httpx.Response]:
         response = await self.client.post(
             "/api/auth/register",
-            json={"name": name, "email": email, "password": password},
+            json={
+                "name": name,
+                "email": email,
+                "password": password,
+                "timezone_name": "Asia/Kolkata",
+            },
         )
         return response.status_code, response
+
+    async def register_and_login(
+        self,
+        name: str,
+        email: str,
+        password: str = "ValidPassword123",
+    ) -> tuple[int, httpx.Response]:
+        status, response = await self.register(name, email, password)
+        if status != 201:
+            return status, response
+        login = await self.client.post(
+            "/api/auth/login",
+            json={"email": email, "password": password},
+        )
+        return status, login
 
     async def test_registration_login_duplicate_and_validation(self) -> None:
         status, registration = await self.register("User A", "UserA@Example.com")
@@ -95,6 +115,31 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         profile = registration.json()["user"]
         self.assertEqual(profile["email"], "usera@example.com")
         self.assertNotIn("password_hash", profile)
+        self.assertNotIn("email_verified", profile)
+        self.assertNotIn("access_token", registration.json())
+        self.assertNotIn("helpmate_refresh", registration.cookies)
+
+        immediate_login = await self.client.post(
+            "/api/auth/login",
+            json={"email": "USERA@example.com", "password": "ValidPassword123"},
+        )
+        self.assertEqual(immediate_login.status_code, 200)
+        db = get_session_factory()()
+        try:
+            user = db.scalar(select(User).where(User.email == "usera@example.com"))
+            self.assertIsNotNone(user)
+            self.assertFalse(user.email_verified)
+        finally:
+            db.close()
+
+        db = get_session_factory()()
+        try:
+            user = db.scalar(select(User).where(User.email == "usera@example.com"))
+            assert user is not None
+            user.email_verified = False
+            db.commit()
+        finally:
+            db.close()
 
         duplicate_status, duplicate = await self.register("Another", "usera@example.com")
         self.assertEqual(duplicate_status, 409)
@@ -126,7 +171,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wrong_login.status_code, 401)
 
     async def test_refresh_rotation_logout_and_invalid_access_tokens(self) -> None:
-        status, registration = await self.register("User A", "refresh@example.com")
+        status, registration = await self.register_and_login("User A", "refresh@example.com")
         self.assertEqual(status, 201)
         first_refresh = registration.cookies["helpmate_refresh"]
         csrf = registration.cookies["helpmate_csrf"]
@@ -206,7 +251,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(revoked.status_code, 401)
 
     async def test_concurrent_refresh_consumes_token_once(self) -> None:
-        status, registration = await self.register("Concurrent User", "concurrent@example.com")
+        status, registration = await self.register_and_login("Concurrent User", "concurrent@example.com")
         self.assertEqual(status, 201)
         refresh = registration.cookies["helpmate_refresh"]
         csrf = registration.cookies["helpmate_csrf"]
@@ -242,7 +287,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
                 "HELPMATE_FRONTEND_ORIGINS": "https://app.example.com",
             },
         ):
-            status, registration = await self.register("Cookie User", "cookie@example.com")
+            status, registration = await self.register_and_login("Cookie User", "cookie@example.com")
             self.assertEqual(status, 201)
             set_cookie = registration.headers["set-cookie"].lower()
             self.assertIn("httponly", set_cookie)
@@ -293,7 +338,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(bind.status_code, 200)
 
-            status_b, registration_b = await self.register("Other Cookie User", "cookie-b@example.com")
+            status_b, registration_b = await self.register_and_login("Other Cookie User", "cookie-b@example.com")
             self.assertEqual(status_b, 201)
             access_token_b = registration_b.json()["access_token"]
             cross_revoke = await self.client.post(
@@ -334,27 +379,29 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(revoked.status_code, 401)
 
-    async def test_recovery_verification_expiration_and_single_use(self) -> None:
+    async def test_recovery_expiration_single_use_and_session_revocation(self) -> None:
         status, registration = await self.register("Recovery User", "recovery@example.com")
         self.assertEqual(status, 201)
         user_id = registration.json()["user"]["id"]
         from src.voice_agent.auth import (
             confirm_recovery_token,
-            confirm_verification_token,
             issue_recovery_token,
-            issue_verification_token,
             _token_hash,
         )
         db = get_session_factory()()
         try:
-            verification = issue_verification_token(db, user_id)
-            confirm_verification_token(db, verification)
-            reused_verification = False
-            try:
-                confirm_verification_token(db, verification)
-            except HTTPException:
-                reused_verification = True
-            self.assertTrue(reused_verification)
+            login_before_recovery = await self.client.post(
+                "/api/auth/login",
+                json={"email": "recovery@example.com", "password": "ValidPassword123"},
+            )
+            self.assertEqual(login_before_recovery.status_code, 200)
+            old_access = login_before_recovery.json()["access_token"]
+            voice_response = await self.client.post(
+                "/api/voice/session",
+                headers={"Authorization": f"Bearer {old_access}"},
+            )
+            self.assertEqual(voice_response.status_code, 200)
+            old_voice_session = voice_response.json()["session_token"]
 
             recovery = issue_recovery_token(db, "recovery@example.com")
             self.assertIsNotNone(recovery)
@@ -383,12 +430,29 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             db.close()
 
-            old_access = registration.json()["access_token"]
             old_access_result = await self.client.get(
                 "/api/auth/me",
                 headers={"Authorization": f"Bearer {old_access}"},
             )
             self.assertEqual(old_access_result.status_code, 401)
+            old_voice = await self.client.get(
+                "/internal/voice/session/verify",
+                headers={
+                    "X-Helpmate-Service-Token": "test-service-token",
+                    "X-Helpmate-Session-Token": old_voice_session,
+                },
+            )
+            self.assertEqual(old_voice.status_code, 401)
+            new_login = await self.client.post(
+                "/api/auth/login",
+                json={"email": "recovery@example.com", "password": "RecoveryPassword123"},
+            )
+            self.assertEqual(new_login.status_code, 200)
+            old_password = await self.client.post(
+                "/api/auth/login",
+                json={"email": "recovery@example.com", "password": "ValidPassword123"},
+            )
+            self.assertEqual(old_password.status_code, 401)
 
             recovery_response = await self.client.post(
                 "/api/auth/recovery/request",
@@ -396,6 +460,96 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(recovery_response.status_code, 200)
             self.assertEqual(recovery_response.json(), {"accepted": True})
+
+    async def test_registration_without_verification_and_recovery_email_workflow(self) -> None:
+        registration = await self.client.post(
+            "/api/auth/register",
+            json={
+                "name": "Workflow User",
+                "email": "workflow@example.com",
+                "password": "ValidPassword123",
+                "timezone_name": "America/New_York",
+            },
+        )
+        self.assertEqual(registration.status_code, 201)
+        self.assertNotIn("verification_required", registration.json())
+        self.assertEqual(
+            (
+                await self.client.post(
+                    "/api/auth/login",
+                    json={"email": "workflow@example.com", "password": "ValidPassword123"},
+                )
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    "/api/auth/verify/request", json={"email": "workflow@example.com"}
+                )
+            ).status_code,
+            404,
+        )
+
+        login = await self.client.post(
+            "/api/auth/login",
+            json={"email": "workflow@example.com", "password": "ValidPassword123"},
+        )
+        self.assertEqual(login.status_code, 200)
+        old_access = login.json()["access_token"]
+        voice = await self.client.post(
+            "/api/voice/session", headers={"Authorization": f"Bearer {old_access}"}
+        )
+        self.assertEqual(voice.status_code, 200)
+        voice_token = voice.json()["session_token"]
+
+        with (
+            patch.object(api, "email_is_configured", return_value=True),
+            patch.object(api, "send_recovery_email") as send_recovery,
+        ):
+            known = await self.client.post(
+                "/api/auth/recovery/request", json={"email": "workflow@example.com"}
+            )
+            unknown = await self.client.post(
+                "/api/auth/recovery/request", json={"email": "missing@example.com"}
+            )
+            self.assertEqual(known.json(), unknown.json())
+            recovery_token = send_recovery.call_args.args[2]
+
+        reset = await self.client.post(
+            "/api/auth/recovery/confirm",
+            json={"token": recovery_token, "new_password": "UpdatedPassword456"},
+        )
+        self.assertEqual(reset.status_code, 200)
+        self.assertEqual(
+            (
+                await self.client.get(
+                    "/api/auth/me", headers={"Authorization": f"Bearer {old_access}"}
+                )
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            (
+                await self.client.get(
+                    "/internal/voice/session/verify",
+                    headers={
+                        "X-Helpmate-Service-Token": "test-service-token",
+                        "X-Helpmate-Session-Token": voice_token,
+                    },
+                )
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    "/api/auth/login",
+                    json={"email": "workflow@example.com", "password": "UpdatedPassword456"},
+                )
+            ).status_code,
+            200,
+        )
 
     async def test_login_register_and_refresh_rate_limits(self) -> None:
         api._rate_limiter.reset()
@@ -424,7 +578,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(register_second[0], 429)
 
             api._rate_limiter.reset()
-            refresh = await self.register("Limit C", "limit-c@example.com")
+            refresh = await self.register_and_login("Limit C", "limit-c@example.com")
             csrf = refresh[1].cookies["helpmate_csrf"]
             cookie = refresh[1].cookies["helpmate_refresh"]
             first_refresh = await self.client.post(
@@ -446,39 +600,15 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(second_refresh.status_code, 429)
 
-    async def test_verification_and_recovery_endpoints_are_rate_limited(self) -> None:
+    async def test_recovery_endpoints_are_rate_limited(self) -> None:
         api._rate_limiter.reset()
         with patch.dict(
             os.environ,
             {
-                "HELPMATE_VERIFY_REQUEST_RATE_LIMIT": "1",
-                "HELPMATE_VERIFY_CONFIRM_RATE_LIMIT": "1",
                 "HELPMATE_RECOVERY_REQUEST_RATE_LIMIT": "1",
                 "HELPMATE_RECOVERY_CONFIRM_RATE_LIMIT": "1",
             },
         ):
-            verification_request = {
-                "email": "unknown-rate@example.com",
-            }
-            self.assertEqual(
-                (await self.client.post("/api/auth/verify/request", json=verification_request)).status_code,
-                200,
-            )
-            self.assertEqual(
-                (await self.client.post("/api/auth/verify/request", json=verification_request)).status_code,
-                429,
-            )
-
-            verification_confirm = {"token": "invalid-token"}
-            self.assertEqual(
-                (await self.client.post("/api/auth/verify/confirm", json=verification_confirm)).status_code,
-                400,
-            )
-            self.assertEqual(
-                (await self.client.post("/api/auth/verify/confirm", json=verification_confirm)).status_code,
-                429,
-            )
-
             recovery_request = {"email": "unknown-rate@example.com"}
             self.assertEqual(
                 (await self.client.post("/api/auth/recovery/request", json=recovery_request)).status_code,
@@ -503,8 +633,8 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_task_reminder_note_history_and_history_isolation(self) -> None:
-        _, response_a = await self.register("User A", "a@example.com")
-        _, response_b = await self.register("User B", "b@example.com")
+        _, response_a = await self.register_and_login("User A", "a@example.com")
+        _, response_b = await self.register_and_login("User B", "b@example.com")
         token_a = response_a.json()["access_token"]
         token_b = response_b.json()["access_token"]
         user_a = response_a.json()["user"]["id"]
@@ -588,7 +718,7 @@ class AuthIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history_b.json(), [])
 
     async def test_internal_requires_service_and_voice_session(self) -> None:
-        _, response_a = await self.register("Voice User", "voice@example.com")
+        _, response_a = await self.register_and_login("Voice User", "voice@example.com")
         access_token = response_a.json()["access_token"]
 
         session = await self.client.post(

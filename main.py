@@ -53,6 +53,12 @@ def main() -> None:
         create_moss_index()
         return
 
+    if len(sys.argv) > 1 and sys.argv[1] == "reminder-worker":
+        from voice_agent.reminder_worker import run_reminder_worker
+
+        run_reminder_worker()
+        return
+
     from pipecat.runner.run import main as pipecat_main
 
     pipecat_main()

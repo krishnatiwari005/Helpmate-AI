@@ -13,6 +13,7 @@ export type UserProfile = {
   name: string
   email: string
   is_active: boolean
+  timezone_name: string | null
   created_at: string
   updated_at: string
 }
@@ -28,6 +29,9 @@ type AuthContextValue = {
   loading: boolean
   login: (email: string, password: string) => Promise<void>
   register: (name: string, email: string, password: string) => Promise<void>
+  requestPasswordRecovery: (email: string) => Promise<void>
+  resetPassword: (token: string, newPassword: string) => Promise<void>
+  updateTimezone: (timezoneName: string) => Promise<void>
   logout: () => Promise<void>
   refreshAccessToken: () => Promise<boolean>
   setVoiceSession: (sessionToken: string) => void
@@ -145,10 +149,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    void authApi<UserProfile>('/api/auth/me')
-      .then(setUser)
-      .catch(() => setUser(null))
-      .finally(() => setLoading(false))
+    void (async () => {
+      try {
+        let profile = await authApi<UserProfile>('/api/auth/me')
+        if (!profile.timezone_name) {
+          const timezoneName = Intl.DateTimeFormat().resolvedOptions().timeZone
+          if (timezoneName) {
+            try {
+              profile = await authApi<UserProfile>('/api/account/timezone', {
+                method: 'PUT',
+                body: JSON.stringify({ timezone_name: timezoneName }),
+              })
+            } catch {
+              // Keep the authenticated profile if timezone saving is unavailable.
+            }
+          }
+        }
+        setUser(profile)
+      } catch {
+        setUser(null)
+      } finally {
+        setLoading(false)
+      }
+    })()
   }, [])
 
   const login = useCallback(async (email: string, password: string) => {
@@ -161,12 +184,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const register = useCallback(async (name: string, email: string, password: string) => {
-    const result = await authApi<AuthResult>('/api/auth/register', {
+    await authApi<{ user: UserProfile }>('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ name, email, password }),
+      body: JSON.stringify({
+        name,
+        email,
+        password,
+        timezone_name: Intl.DateTimeFormat().resolvedOptions().timeZone || null,
+      }),
     })
-    accessToken = result.access_token
-    setUser(result.user)
+    accessToken = null
+    setUser(null)
+  }, [])
+
+  const requestPasswordRecovery = useCallback(async (email: string) => {
+    await authApi('/api/auth/recovery/request', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    })
+  }, [])
+
+  const resetPassword = useCallback(async (token: string, newPassword: string) => {
+    await authApi('/api/auth/recovery/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ token, new_password: newPassword }),
+    })
+  }, [])
+
+  const updateTimezone = useCallback(async (timezoneName: string) => {
+    const profile = await authApi<UserProfile>('/api/account/timezone', {
+      method: 'PUT',
+      body: JSON.stringify({ timezone_name: timezoneName }),
+    })
+    setUser(profile)
   }, [])
 
   const logout = useCallback(async () => {
@@ -205,12 +255,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loading,
       login,
       register,
+      requestPasswordRecovery,
+      resetPassword,
+      updateTimezone,
       logout,
       refreshAccessToken,
       setVoiceSession,
       revokeVoiceSession,
     }),
-    [user, loading, login, register, logout, setVoiceSession, revokeVoiceSession],
+    [
+      user,
+      loading,
+      login,
+      register,
+      requestPasswordRecovery,
+      resetPassword,
+      updateTimezone,
+      logout,
+      setVoiceSession,
+      revokeVoiceSession,
+    ],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

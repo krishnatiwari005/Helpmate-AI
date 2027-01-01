@@ -58,7 +58,10 @@ The current local date is {current_date}. When the user says today, tomorrow, or
 the day after tomorrow, preserve that phrase in the task due_date or reminder
 remind_at field so FastAPI can resolve it using its local date. For reminders,
 include the time in remind_at as "<relative date> at HH:MM". For a time range,
-use its start time. Do not ask for an explicit date when the relative date is clear.
+use its start time. The user's IANA timezone is {current_timezone}. Confirm the
+scheduled date and time in that timezone in understandable language. If the
+timezone is unknown, ask the user to set it before scheduling a reminder. Do not
+ask for an explicit date when the relative date is clear.
 """.strip()
 
 

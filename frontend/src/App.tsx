@@ -14,7 +14,17 @@ import { authApi as api, useAuth, type UserProfile } from './auth'
 
 type Page = 'Home' | 'AI Assistant' | 'My Tasks' | 'Reminders' | 'My Notes' | 'History' | 'Settings'
 type Task = { id: number; title: string; due_date?: string; status: string }
-type Reminder = { id: number; title: string; remind_at: string; status: string }
+type Reminder = {
+  id: number
+  title: string
+  remind_at: string
+  timezone_name: string | null
+  status: string
+  delivery_status: 'scheduled' | 'sending' | 'retrying' | 'not_configured' | 'delivered' | 'failed' | 'cancelled'
+  delivery_attempt_count: number
+  delivered_at: string | null
+  last_delivery_error_category: string | null
+}
 type Note = { id: number; title?: string; content: string }
 const PIPECAT_START_URL =
   (import.meta.env.VITE_PIPECAT_START_URL as string | undefined) ||
@@ -23,11 +33,27 @@ const PIPECAT_START_URL =
 const navItems: Page[] = ['Home', 'AI Assistant', 'My Tasks', 'Reminders', 'My Notes', 'History', 'Settings']
 
 export default function App() {
-  const { user, loading, login, register, logout, revokeVoiceSession } = useAuth()
+  const {
+    user,
+    loading,
+    login,
+    register,
+    requestPasswordRecovery,
+    resetPassword,
+    updateTimezone,
+    logout,
+    revokeVoiceSession,
+  } = useAuth()
   if (loading) return <div className="auth-screen"><div className="auth-card"><p>Loading HelpMate...</p></div></div>
-  if (!user) return <AuthScreen onLogin={login} onRegister={register} />
+  if (!user) return <AuthScreen
+    onLogin={login}
+    onRegister={register}
+    onRequestRecovery={requestPasswordRecovery}
+    onResetPassword={resetPassword}
+  />
   return <DashboardApp
     user={user}
+    onUpdateTimezone={updateTimezone}
     onLogout={async () => {
       await revokeVoiceSession()
       await logout()
@@ -38,21 +64,30 @@ export default function App() {
 function AuthScreen({
   onLogin,
   onRegister,
+  onRequestRecovery,
+  onResetPassword,
 }: {
   onLogin: (email: string, password: string) => Promise<void>
   onRegister: (name: string, email: string, password: string) => Promise<void>
+  onRequestRecovery: (email: string) => Promise<void>
+  onResetPassword: (token: string, password: string) => Promise<void>
 }) {
-  const [mode, setMode] = useState<'login' | 'register'>('login')
+  type Mode = 'login' | 'register' | 'forgot' | 'reset' | 'reset_success'
+  const query = new URLSearchParams(window.location.search)
+  const resetToken = query.get('reset') || ''
+  const [mode, setMode] = useState<Mode>(() => resetToken ? 'reset' : 'login')
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
   async function submitAuth(event: FormEvent) {
     event.preventDefault()
     setError('')
-    if (mode === 'register') {
+    if (mode === 'register' || mode === 'reset') {
       if (password.length < 10) {
         setError('Password must be at least 10 characters.')
         return
@@ -72,8 +107,22 @@ function AuthScreen({
     }
     setSubmitting(true)
     try {
-      if (mode === 'register') await onRegister(name, email, password)
-      else await onLogin(email, password)
+      if (mode === 'register') {
+        await onRegister(name, email, password)
+        setMode('login')
+        setPassword('')
+        setNotice('Account created. You can sign in now.')
+      } else if (mode === 'login') {
+        await onLogin(email, password)
+      } else if (mode === 'forgot') {
+        await onRequestRecovery(email)
+        setNotice('If an eligible account exists, reset instructions will be sent when email delivery is configured.')
+      } else if (mode === 'reset') {
+        if (password !== confirmPassword) throw new Error('Passwords do not match.')
+        await onResetPassword(resetToken, password)
+        setMode('reset_success')
+        window.history.replaceState(null, '', window.location.pathname)
+      }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Authentication failed.')
     } finally {
@@ -85,34 +134,31 @@ function AuthScreen({
     <main className="auth-screen">
       <section className="auth-card card">
         <div className="brand auth-brand"><span className="brand-mark">H</span><span>HelpMate AI</span></div>
-        <h1>{mode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
-        <p className="muted">{mode === 'login' ? 'Sign in to access your personal dashboard.' : 'Create a private account for your tasks, reminders and notes.'}</p>
-        <div className="auth-tabs">
+        <h1>{mode === 'login' ? 'Welcome back' : mode === 'register' ? 'Create your account' : mode === 'forgot' ? 'Reset your password' : mode === 'reset' ? 'Choose a new password' : 'Password updated'}</h1>
+        <p className="muted">{mode === 'login' ? 'Sign in to access your personal dashboard.' : mode === 'register' ? 'Create a private account for your tasks, reminders and notes.' : mode === 'forgot' ? 'Enter your email. The response is the same whether an account exists or not.' : mode === 'reset' ? 'Use at least 10 characters with upper and lowercase letters and a number.' : 'Your password has been changed. Sign in with your new password.'}</p>
+        {(mode === 'login' || mode === 'register') && <div className="auth-tabs">
           <button type="button" className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>Login</button>
           <button type="button" className={mode === 'register' ? 'active' : ''} onClick={() => setMode('register')}>Register</button>
-        </div>
-        <form className="auth-form" onSubmit={submitAuth}>
+        </div>}
+        {['login', 'register', 'forgot', 'reset'].includes(mode) && <form className="auth-form" onSubmit={submitAuth}>
           {mode === 'register' && <input value={name} onChange={event => setName(event.target.value)} placeholder="Name" autoComplete="name" required />}
-          <input value={email} onChange={event => setEmail(event.target.value)} placeholder="Email" type="email" autoComplete="email" required />
-          <input
-            value={password}
-            onChange={event => setPassword(event.target.value)}
-            placeholder="Password"
-            type="password"
-            minLength={mode === 'register' ? 10 : undefined}
-            autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-            required
-          />
+          {(mode === 'login' || mode === 'register' || mode === 'forgot') && <input value={email} onChange={event => setEmail(event.target.value)} placeholder="Email" type="email" autoComplete="email" required />}
+          {(mode === 'login' || mode === 'register' || mode === 'reset') && <input value={password} onChange={event => setPassword(event.target.value)} placeholder={mode === 'reset' ? 'New password' : 'Password'} type="password" minLength={mode === 'register' || mode === 'reset' ? 10 : undefined} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} required />}
+          {mode === 'reset' && <input value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} placeholder="Confirm new password" type="password" minLength={10} autoComplete="new-password" required />}
           {mode === 'register' && <p className="password-hint">Use at least 10 characters with uppercase, lowercase, and a number.</p>}
           {error && <p className="auth-error" role="alert">{error}</p>}
-          <button className="primary" type="submit" disabled={submitting}>{submitting ? 'Please wait...' : mode === 'login' ? 'Login' : 'Create account'}</button>
-        </form>
+          {notice && <p className="muted" role="status">{notice}</p>}
+          <button className="primary" type="submit" disabled={submitting}>{submitting ? 'Please wait...' : mode === 'login' ? 'Login' : mode === 'register' ? 'Create account' : mode === 'forgot' ? 'Send reset link' : 'Save new password'}</button>
+        </form>}
+        {error && !['login', 'register', 'forgot', 'reset'].includes(mode) && <p className="auth-error" role="alert">{error}</p>}
+        {mode !== 'login' && <button type="button" onClick={() => { setMode('login'); setError(''); setNotice('') }}>Back to login</button>}
+        {mode === 'login' && <div className="auth-form"><button type="button" onClick={() => { setMode('forgot'); setError(''); setNotice('') }}>Forgot password?</button></div>}
       </section>
     </main>
   )
 }
 
-function DashboardApp({ user, onLogout }: { user: UserProfile; onLogout: () => Promise<void> }) {
+function DashboardApp({ user, onLogout, onUpdateTimezone }: { user: UserProfile; onLogout: () => Promise<void>; onUpdateTimezone: (timezoneName: string) => Promise<void> }) {
   const [page, setPage] = useState<Page>('Home')
   const [tasks, setTasks] = useState<Task[]>([])
   const [reminders, setReminders] = useState<Reminder[]>([])
@@ -190,7 +236,7 @@ function DashboardApp({ user, onLogout }: { user: UserProfile; onLogout: () => P
         {page === 'Reminders' && <Reminders reminders={reminders} refresh={refresh} />}
         {page === 'My Notes' && <Notes notes={notes} refresh={refresh} />}
         {page === 'History' && <History history={history} />}
-        {page === 'Settings' && <Settings user={user} onLogout={onLogout} />}
+        {page === 'Settings' && <Settings user={user} onLogout={onLogout} onUpdateTimezone={onUpdateTimezone} />}
       </main>
     </div>
   )
@@ -518,18 +564,103 @@ function Tasks({ tasks, refresh }: { tasks: Task[]; refresh: () => Promise<void>
 function Reminders({ reminders, refresh }: { reminders: Reminder[]; refresh: () => Promise<void> }) {
   const [title, setTitle] = useState('')
   const [at, setAt] = useState('')
+  const [editingId, setEditingId] = useState<number | null>(null)
+  const [editAt, setEditAt] = useState('')
+  const [error, setError] = useState('')
   async function add(event: FormEvent) {
     event.preventDefault()
     if (!title.trim() || !at) return
-    await api('/api/reminders', { method: 'POST', body: JSON.stringify({ title, remind_at: at }) })
-    setTitle(''); setAt(''); await refresh()
+    try {
+      setError('')
+      await api('/api/reminders', { method: 'POST', body: JSON.stringify({ title, remind_at: at }) })
+      setTitle(''); setAt(''); await refresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not create reminder.')
+    }
+  }
+  async function saveEdit(reminder: Reminder) {
+    if (!editAt) return
+    try {
+      setError('')
+      await api(`/api/reminders/${reminder.id}`, { method: 'PATCH', body: JSON.stringify({ remind_at: editAt }) })
+      setEditingId(null); setEditAt(''); await refresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not update reminder.')
+    }
+  }
+  async function complete(reminder: Reminder) {
+    try {
+      setError('')
+      await api(`/api/reminders/${reminder.id}/complete`, { method: 'POST' })
+      await refresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not complete reminder.')
+    }
+  }
+  async function remove(reminder: Reminder) {
+    try {
+      setError('')
+      await api(`/api/reminders/${reminder.id}`, { method: 'DELETE' })
+      await refresh()
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not delete reminder.')
+    }
   }
   return (
     <section className="card manager">
-      <form className="inline-form" onSubmit={add}><input value={title} onChange={e => setTitle(e.target.value)} placeholder="Reminder" /><input type="datetime-local" value={at} onChange={e => setAt(e.target.value)} /><button className="primary" type="submit">Add reminder</button></form>
-      <div>{reminders.map(reminder => <div className="manager-row" key={reminder.id}><span className="clock">◷</span><div className="grow"><strong>{reminder.title}</strong><small>{reminder.remind_at}</small></div><button className="danger" onClick={async () => { await api(`/api/reminders/${reminder.id}`, { method: 'DELETE' }); await refresh() }}>Delete</button></div>)}</div>
+      <form className="inline-form" onSubmit={add}>
+        <input value={title} onChange={e => setTitle(e.target.value)} placeholder="Reminder" aria-label="Reminder title" required />
+        <input type="datetime-local" value={at} onChange={e => setAt(e.target.value)} aria-label="Reminder date and time" required />
+        <span className="muted">{Intl.DateTimeFormat().resolvedOptions().timeZone}</span>
+        <button className="primary" type="submit">Add reminder</button>
+      </form>
+      {error && <p className="auth-error" role="alert">{error}</p>}
+      <div>{reminders.map(reminder => <div className="manager-row" key={reminder.id}>
+        <span className="clock">◷</span>
+        <div className="grow">
+          <strong>{reminder.title}</strong>
+          {editingId === reminder.id
+            ? <input type="datetime-local" value={editAt} onChange={event => setEditAt(event.target.value)} aria-label="Updated reminder date and time" />
+            : <small>{formatReminderTime(reminder.remind_at, reminder.timezone_name)}</small>}
+          <small>Reminder: {reminder.status} · Delivery: {reminder.delivery_status.replace(/_/g, ' ')}{reminder.delivery_attempt_count ? ` · Attempts: ${reminder.delivery_attempt_count}` : ''}</small>
+          {reminder.last_delivery_error_category && <small className="auth-error">Delivery issue: {reminder.last_delivery_error_category.replace(/_/g, ' ')}</small>}
+        </div>
+        {editingId === reminder.id
+          ? <><button onClick={() => void saveEdit(reminder)}>Save time</button><button onClick={() => { setEditingId(null); setEditAt('') }}>Cancel edit</button></>
+          : reminder.status === 'pending' && <>
+            <button onClick={() => { setEditingId(reminder.id); setEditAt(toReminderInputValue(reminder.remind_at, reminder.timezone_name)) }}>Edit time</button>
+            <button onClick={() => void complete(reminder)}>Complete</button>
+            <button className="danger" onClick={() => void remove(reminder)}>Cancel reminder</button>
+          </>}
+      </div>)}</div>
     </section>
   )
+}
+
+function formatReminderTime(value: string, timezoneName: string | null): string {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      ...(timezoneName ? { timeZone: timezoneName } : {}),
+    }).format(new Date(value))
+  } catch {
+    return new Date(value).toLocaleString()
+  }
+}
+
+function toReminderInputValue(value: string, timezoneName: string | null): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    ...(timezoneName ? { timeZone: timezoneName } : {}),
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(value))
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]))
+  return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}`
 }
 
 function Notes({ notes, refresh }: { notes: Note[]; refresh: () => Promise<void> }) {
@@ -569,15 +700,26 @@ function History({ history }: { history: Array<{ id: number; kind: string; title
 function Settings({
   user,
   onLogout,
+  onUpdateTimezone,
 }: {
   user: UserProfile
   onLogout: () => Promise<void>
+  onUpdateTimezone: (timezoneName: string) => Promise<void>
 }) {
   const [voice, setVoice] = useState(true)
+  const [timezoneName, setTimezoneName] = useState(user.timezone_name || Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const [timezoneMessage, setTimezoneMessage] = useState('')
+  const [savingTimezone, setSavingTimezone] = useState(false)
   return (
     <section className="card settings-card">
       <h3>Account</h3>
       <p><strong>{user.name}</strong><br /><span className="muted">{user.email}</span></p>
+      <form className="inline-form" onSubmit={event => { event.preventDefault(); setSavingTimezone(true); void onUpdateTimezone(timezoneName).then(() => setTimezoneMessage('Timezone saved.')).catch(caught => setTimezoneMessage(caught instanceof Error ? caught.message : 'Could not save timezone.')).finally(() => setSavingTimezone(false)) }}>
+        <label htmlFor="account-timezone">Reminder timezone</label>
+        <input id="account-timezone" value={timezoneName} onChange={event => setTimezoneName(event.target.value)} placeholder="Region/City" required />
+        <button type="submit" disabled={savingTimezone}>{savingTimezone ? 'Saving...' : 'Save timezone'}</button>
+        {timezoneMessage && <span role="status">{timezoneMessage}</span>}
+      </form>
       <h3>Assistant preferences</h3>
       <label><span>Voice responses</span><input type="checkbox" checked={voice} onChange={e => setVoice(e.target.checked)} /></label>
       <label><span>Default task view</span><select><option>Pending tasks</option><option>All tasks</option></select></label>

@@ -37,6 +37,7 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")
     )
+    timezone_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
@@ -168,6 +169,12 @@ class Reminder(Base):
     __table_args__ = (
         Index("ix_reminders_user_id", "user_id"),
         Index("ix_reminders_user_status", "user_id", "status"),
+        Index(
+            "ix_reminders_delivery_due",
+            "delivery_status",
+            "remind_at",
+            "next_attempt_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -177,6 +184,25 @@ class Reminder(Base):
     )
     status: Mapped[str] = mapped_column(
         String(20), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    timezone_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    delivery_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="scheduled", server_default=text("'scheduled'")
+    )
+    delivery_attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    delivery_claim_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_delivery_error_category: Mapped[str | None] = mapped_column(
+        String(48), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False

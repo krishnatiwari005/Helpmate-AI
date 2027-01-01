@@ -7,12 +7,13 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from fastapi import Depends, Header, HTTPException
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -20,7 +21,6 @@ from sqlalchemy.orm import Session
 from .database import get_db
 from .db_models import (
     AccountRecoveryToken,
-    EmailVerificationToken,
     RefreshToken,
     User,
     VoiceSession,
@@ -34,6 +34,19 @@ class RegisterInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     email: EmailStr
     password: str = Field(max_length=128)
+    timezone_name: str | None = Field(default=None, max_length=64)
+
+    @field_validator("timezone_name")
+    @classmethod
+    def _validate_timezone(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timezone_name must be a valid IANA timezone.") from None
+        return value
+
 
 
 class LoginInput(BaseModel):
@@ -45,8 +58,8 @@ class UserProfile(BaseModel):
     id: int
     name: str
     email: str
-    email_verified: bool
     is_active: bool
+    timezone_name: str | None
     created_at: str
     updated_at: str
 
@@ -80,12 +93,18 @@ class RecoveryConfirmInput(BaseModel):
     new_password: str = Field(max_length=128)
 
 
-class VerificationRequestInput(BaseModel):
-    email: EmailStr
+class UserTimezoneInput(BaseModel):
+    timezone_name: str = Field(min_length=1, max_length=64)
 
+    @field_validator("timezone_name")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timezone_name must be a valid IANA timezone.") from None
+        return value
 
-class VerificationConfirmInput(BaseModel):
-    token: str
 
 
 def _now() -> datetime:
@@ -132,6 +151,13 @@ def _refresh_expire_days() -> int:
         return 7
 
 
+def _configured_positive_int(name: str, default: int, *, maximum: int) -> int:
+    try:
+        return max(1, min(maximum, int(os.getenv(name, str(default)))))
+    except ValueError:
+        return default
+
+
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -141,8 +167,8 @@ def _profile(user: User) -> UserProfile:
         id=user.id,
         name=user.name,
         email=user.email,
-        email_verified=user.email_verified,
         is_active=user.is_active,
+        timezone_name=user.timezone_name,
         created_at=user.created_at.isoformat(timespec="seconds"),
         updated_at=user.updated_at.isoformat(timespec="seconds"),
     )
@@ -165,7 +191,7 @@ def create_access_token(db: Session, user_id: int) -> str:
     )
 
 
-def register_user(db: Session, payload: RegisterInput) -> tuple[AuthResult, str, datetime]:
+def register_user(db: Session, payload: RegisterInput) -> UserProfile:
     validate_password(payload.password)
     email = normalize_email(payload.email)
     name = payload.name.strip()
@@ -176,9 +202,12 @@ def register_user(db: Session, payload: RegisterInput) -> tuple[AuthResult, str,
         name=name,
         email=email,
         password_hash=password_hasher.hash(payload.password),
+        # Keep the legacy column for schema compatibility. Authentication no
+        # longer depends on this value.
         email_verified=False,
         access_session_version=0,
         is_active=True,
+        timezone_name=payload.timezone_name,
         created_at=now,
         updated_at=now,
     )
@@ -188,15 +217,9 @@ def register_user(db: Session, payload: RegisterInput) -> tuple[AuthResult, str,
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(409, "An account with this email already exists.") from exc
-    issue_verification_token(db, user.id)
-    refresh_token, refresh_expires = issue_refresh_token(db, user.id)
     db.commit()
     db.refresh(user)
-    return (
-        AuthResult(access_token=create_access_token(db, user.id), user=_profile(user)),
-        refresh_token,
-        refresh_expires,
-    )
+    return _profile(user)
 
 
 def verify_password(password_hash: str, password: str) -> bool:
@@ -363,6 +386,21 @@ def issue_voice_session(db: Session, user_id: int) -> VoiceSessionResult:
     return VoiceSessionResult(session_token=token, expires_at=_iso(expires))
 
 
+def update_user_timezone(db: Session, user_id: int, timezone_name: str) -> UserProfile:
+    try:
+        ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise HTTPException(400, "A valid IANA timezone is required.") from exc
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(401, "Authentication is required.")
+    user.timezone_name = timezone_name
+    user.updated_at = _now()
+    db.commit()
+    db.refresh(user)
+    return _profile(user)
+
+
 def verify_voice_session(db: Session, token: str) -> int:
     if not token:
         raise HTTPException(401, "Valid voice session credentials are required.")
@@ -436,58 +474,19 @@ def verify_voice_runner_token(db: Session, runner_token: str) -> int:
     return row.user_id
 
 
-def issue_verification_token(db: Session, user_id: int) -> str:
-    token = secrets.token_urlsafe(32)
-    now = _now()
-    expires = now + timedelta(hours=24)
-    for row in db.scalars(
-        select(EmailVerificationToken).where(
-            EmailVerificationToken.user_id == user_id,
-            EmailVerificationToken.used_at.is_(None),
-        )
-    ).all():
-        db.delete(row)
-    db.flush()
-    db.add(
-        EmailVerificationToken(
-            user_id=user_id,
-            token_hash=_token_hash(token),
-            expires_at=expires,
-            used_at=None,
-            created_at=now,
-        )
-    )
-    db.flush()
-    return token
-
-
-def confirm_verification_token(db: Session, token: str) -> None:
-    now = _now()
-    row = db.scalar(
-        select(EmailVerificationToken).where(
-            EmailVerificationToken.token_hash == _token_hash(token)
-        )
-    )
-    if row is None or row.used_at is not None:
-        raise HTTPException(400, "Verification token is invalid or already used.")
-    if row.expires_at <= now:
-        raise HTTPException(400, "Verification token has expired.")
-    row.used_at = now
-    user = db.get(User, row.user_id)
-    if user is None:
-        raise HTTPException(400, "Verification token is invalid.")
-    user.email_verified = True
-    user.updated_at = now
-    db.commit()
-
-
 def issue_recovery_token(db: Session, email: str) -> str | None:
-    user = db.scalar(select(User).where(User.email == normalize_email(email)))
-    if user is None:
+    user = db.scalar(
+        select(User).where(User.email == normalize_email(email)).with_for_update()
+    )
+    if user is None or not user.is_active:
         return None
     token = secrets.token_urlsafe(32)
     now = _now()
-    expires = now + timedelta(minutes=30)
+    expires = now + timedelta(
+        minutes=_configured_positive_int(
+            "HELPMATE_RECOVERY_TOKEN_EXPIRE_MINUTES", 30, maximum=120
+        )
+    )
     for row in db.scalars(
         select(AccountRecoveryToken).where(
             AccountRecoveryToken.user_id == user.id,
@@ -515,7 +514,7 @@ def confirm_recovery_token(db: Session, token: str, new_password: str) -> None:
     row = db.scalar(
         select(AccountRecoveryToken).where(
             AccountRecoveryToken.token_hash == _token_hash(token)
-        )
+        ).with_for_update()
     )
     if row is None or row.used_at is not None:
         raise HTTPException(400, "Recovery token is invalid or already used.")
@@ -536,4 +535,11 @@ def confirm_recovery_token(db: Session, token: str, new_password: str) -> None:
     ).all()
     for refresh_row in refresh_rows:
         refresh_row.revoked_at = now
+    for voice_session in db.scalars(
+        select(VoiceSession).where(
+            VoiceSession.user_id == user.id,
+            VoiceSession.revoked_at.is_(None),
+        )
+    ).all():
+        voice_session.revoked_at = now
     db.commit()

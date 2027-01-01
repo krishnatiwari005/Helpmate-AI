@@ -84,3 +84,37 @@ FastAPI remains the only owner of application database operations. Pipecat does 
 | Database | PostgreSQL, SQLAlchemy 2.x, psycopg 3, Alembic |
 | Authentication and security | PyJWT, Argon2, CSRF tokens, secure cookie controls, user-scoped authorization |
 | Supporting libraries | HTTPX, python-dotenv, email-validator |
+
+## Reminder delivery and account email
+
+Apply schema changes with `python -m alembic upgrade head`. Run the API and the
+reminder worker as separate long-running processes:
+
+```powershell
+python main.py api
+python main.py reminder-worker
+```
+
+Reminder rows remain in PostgreSQL. The worker claims due reminders using
+PostgreSQL row locks, records attempt and delivery status, and retries temporary
+SMTP failures. If SMTP is not configured, due reminders remain marked as not
+configured and are not reported as delivered.
+
+Configure `HELPMATE_SMTP_HOST`, `HELPMATE_SMTP_PORT`, `HELPMATE_EMAIL_FROM`, and,
+when required by the server, `HELPMATE_SMTP_USERNAME` and
+`HELPMATE_SMTP_PASSWORD`. STARTTLS is enabled by default. Alternatively configure
+SMTP SSL using `HELPMATE_SMTP_SSL=true` and `HELPMATE_SMTP_STARTTLS=false`.
+Set `HELPMATE_FRONTEND_URL` to the HTTPS origin used for password reset links in
+deployed environments. SMTP credentials belong in the deployment secret
+manager or ignored `.env`, never in source control.
+
+The browser's IANA timezone is stored on the account when first reported and can
+be changed in Settings. Reminder instants are stored in PostgreSQL as UTC, with
+the IANA timezone retained for display. Ambiguous or nonexistent daylight-saving
+wall times are rejected and must be rescheduled to an unambiguous time.
+
+Generic SMTP supports safe database claims and stable Message-ID values, but it
+does not provide a universal idempotency guarantee after an SMTP server accepts a
+message and the worker crashes before committing delivery status. That narrow
+failure window can result in a retry duplicate; use a provider with idempotency
+keys if strict exactly-once delivery is required.

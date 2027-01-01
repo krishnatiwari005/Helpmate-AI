@@ -12,7 +12,7 @@ import api
 from src.voice_agent import tools
 from src.voice_agent.auth import _token_hash
 from src.voice_agent.database import get_session_factory, reset_database
-from src.voice_agent.db_models import Task, VoiceSession
+from src.voice_agent.db_models import Task, User, VoiceSession
 from tests.postgres_test_utils import create_temp_schema, drop_temp_schema
 
 
@@ -50,10 +50,24 @@ class InternalApiTests(unittest.IsolatedAsyncioTestCase):
                 "name": "Test User",
                 "email": "test@example.com",
                 "password": "ValidPassword123",
+                "timezone_name": "Asia/Kolkata",
             },
         )
         self.assertEqual(register_response.status_code, 201)
-        access_token = register_response.json()["access_token"]
+        setup_user = get_session_factory()()
+        try:
+            user = setup_user.scalar(select(User).where(User.email == "test@example.com"))
+            assert user is not None
+            user.email_verified = False
+            setup_user.commit()
+        finally:
+            setup_user.close()
+        login_response = await self.client.post(
+            "/api/auth/login",
+            json={"email": "test@example.com", "password": "ValidPassword123"},
+        )
+        self.assertEqual(login_response.status_code, 200)
+        access_token = login_response.json()["access_token"]
         session_response = await self.client.post(
             "/api/voice/session",
             headers={"Authorization": f"Bearer {access_token}"},

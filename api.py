@@ -6,8 +6,9 @@ import os
 import secrets
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import (
     APIRouter,
@@ -21,6 +22,7 @@ from fastapi import (
     Response,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from loguru import logger
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -34,16 +36,13 @@ from src.voice_agent.auth import (
     RecoveryRequestInput,
     REFRESH_COOKIE_NAME,
     RegisterInput,
-    VerificationConfirmInput,
-    VerificationRequestInput,
+    UserTimezoneInput,
     VoiceSessionBindInput,
     VoiceSessionRevokeInput,
     VoiceSessionResult,
     bind_voice_runner_token,
     confirm_recovery_token,
-    confirm_verification_token,
     issue_recovery_token,
-    issue_verification_token,
     issue_voice_session,
     login_user,
     register_user,
@@ -53,9 +52,15 @@ from src.voice_agent.auth import (
     rotate_refresh_token,
     verify_voice_runner_token,
     verify_voice_session,
+    update_user_timezone,
 )
 from src.voice_agent.config import load_local_environment
 from src.voice_agent.database import get_db, get_engine
+from src.voice_agent.email_service import (
+    EmailDeliveryError,
+    email_is_configured,
+    send_recovery_email,
+)
 from src.voice_agent.db_models import (
     ConversationMessage,
     History,
@@ -154,13 +159,40 @@ def _normalize_due_date(value: str | None):
         raise HTTPException(400, "due_date must use YYYY-MM-DD or a supported relative date.") from exc
 
 
-def _normalize_reminder_datetime(value: str) -> datetime:
+def _local_wall_time(value: datetime, timezone_name: str) -> datetime:
+    try:
+        zone = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise HTTPException(400, "Set a valid IANA timezone before scheduling reminders.") from exc
+
+    first = value.replace(tzinfo=zone, fold=0)
+    second = value.replace(tzinfo=zone, fold=1)
+    first_round_trip = first.astimezone(UTC).astimezone(zone).replace(tzinfo=None)
+    second_round_trip = second.astimezone(UTC).astimezone(zone).replace(tzinfo=None)
+    if first_round_trip != value or second_round_trip != value:
+        raise HTTPException(
+            400,
+            "That local time does not exist because of a daylight-saving transition. Choose another time.",
+        )
+    if first.utcoffset() != second.utcoffset():
+        raise HTTPException(
+            400,
+            "That local time occurs twice because of a daylight-saving transition. Choose a different time.",
+        )
+    return first.astimezone(UTC)
+
+
+def _normalize_reminder_datetime(value: str, timezone_name: str | None) -> datetime:
     normalized = value.strip()
     try:
         parsed = datetime.fromisoformat(normalized)
-        if parsed.tzinfo is None:
-            parsed = parsed.astimezone()
-        return parsed
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(UTC)
+        if not timezone_name:
+            raise HTTPException(400, "Set your timezone before scheduling a local reminder time.")
+        return _local_wall_time(parsed, timezone_name)
+    except HTTPException:
+        raise
     except ValueError:
         pass
     lowered = " ".join(normalized.casefold().split())
@@ -177,15 +209,35 @@ def _normalize_reminder_datetime(value: str) -> datetime:
                 time_text = time_text[3:].strip()
             if not time_text:
                 raise HTTPException(400, "A reminder time is required.")
+            if not timezone_name:
+                raise HTTPException(400, "Set your timezone before scheduling a local reminder time.")
             for time_format in ("%H:%M", "%H:%M:%S", "%I:%M %p", "%I %p"):
                 try:
                     reminder_time = datetime.strptime(time_text, time_format).time()
-                    reminder_date = datetime.now().astimezone().date() + timedelta(days=offset)
-                    return datetime.combine(reminder_date, reminder_time).astimezone()
+                    zone = ZoneInfo(timezone_name)
+                    reminder_date = datetime.now(zone).date() + timedelta(days=offset)
+                    return _local_wall_time(
+                        datetime.combine(reminder_date, reminder_time), timezone_name
+                    )
                 except ValueError:
                     continue
             raise HTTPException(400, "Use a relative date followed by a time, such as 'tomorrow at 15:00'.")
     raise HTTPException(400, "remind_at must be ISO date-time or a relative date followed by a time.")
+
+
+def _reminder_response(row: Reminder) -> dict[str, object]:
+    return {
+        "id": row.id,
+        "title": row.title,
+        "remind_at": _dt_text(row.remind_at.astimezone(UTC)),
+        "timezone_name": row.timezone_name,
+        "status": row.status,
+        "delivery_status": row.delivery_status,
+        "delivery_attempt_count": row.delivery_attempt_count,
+        "delivered_at": _dt_text(row.delivered_at) if row.delivered_at else None,
+        "last_delivery_error_category": row.last_delivery_error_category,
+        "created_at": _dt_text(row.created_at),
+    }
 
 
 def _due_text(value) -> str | None:
@@ -332,14 +384,12 @@ def _check_rate_limit(
 def auth_register(
     request: Request,
     payload: RegisterInput,
-    response: Response,
     db: Session = Depends(get_db),
 ):
     _validate_origin(request)
     _check_rate_limit(request, "register", "HELPMATE_REGISTER_RATE_LIMIT", 5, 3600)
-    result, refresh_token, _ = register_user(db, payload)
-    _set_refresh_cookie(response, refresh_token)
-    return result
+    user = register_user(db, payload)
+    return {"user": user}
 
 
 @app.post("/api/auth/login")
@@ -393,29 +443,25 @@ def auth_me(user: CurrentUser):
     return user
 
 
-@app.post("/api/auth/verify/request")
-def auth_verification_request(
-    request: Request,
-    payload: VerificationRequestInput,
-    db: Session = Depends(get_db),
-) -> dict[str, bool]:
-    _check_rate_limit(request, "verify_request", "HELPMATE_VERIFY_REQUEST_RATE_LIMIT", 5, 3600)
-    user = db.scalar(select(User).where(User.email == payload.email.strip().lower()))
-    if user is not None:
-        issue_verification_token(db, user.id)
-        db.commit()
-    return {"accepted": True}
+def _send_account_email(sender, email: str, name: str, token: str) -> None:
+    if not email_is_configured():
+        logger.warning("Account email not sent: category=smtp_not_configured")
+        return
+    try:
+        sender(email, name, token)
+    except EmailDeliveryError as exc:
+        logger.warning("Account email not sent: category={}", exc.category)
+    except Exception:
+        logger.warning("Account email provider failed: category=email_provider_error")
 
 
-@app.post("/api/auth/verify/confirm")
-def auth_verification_confirm(
-    request: Request,
-    payload: VerificationConfirmInput,
+@app.put("/api/account/timezone")
+def set_account_timezone(
+    payload: UserTimezoneInput,
+    user: CurrentUser,
     db: Session = Depends(get_db),
-) -> dict[str, bool]:
-    _check_rate_limit(request, "verify_confirm", "HELPMATE_VERIFY_CONFIRM_RATE_LIMIT", 10, 60)
-    confirm_verification_token(db, payload.token)
-    return {"verified": True}
+):
+    return update_user_timezone(db, user.id, payload.timezone_name)
 
 
 @app.post("/api/auth/recovery/request")
@@ -424,8 +470,15 @@ def auth_recovery_request(
     payload: RecoveryRequestInput,
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
+    _validate_origin(request)
     _check_rate_limit(request, "recovery_request", "HELPMATE_RECOVERY_REQUEST_RATE_LIMIT", 5, 3600)
-    issue_recovery_token(db, payload.email)
+    token = issue_recovery_token(db, payload.email)
+    if token:
+        user = db.scalar(
+            select(User).where(User.email == payload.email.strip().lower())
+        )
+        if user is not None:
+            _send_account_email(send_recovery_email, user.email, user.name, token)
     return {"accepted": True}
 
 
@@ -435,6 +488,7 @@ def auth_recovery_confirm(
     payload: RecoveryConfirmInput,
     db: Session = Depends(get_db),
 ) -> dict[str, bool]:
+    _validate_origin(request)
     _check_rate_limit(request, "recovery_confirm", "HELPMATE_RECOVERY_CONFIRM_RATE_LIMIT", 10, 60)
     confirm_recovery_token(db, payload.token, payload.new_password)
     return {"recovered": True}
@@ -575,13 +629,7 @@ def get_reminders(
     if status != "all":
         statement = statement.where(Reminder.status == status)
     rows = db.scalars(statement.order_by(Reminder.remind_at.asc(), Reminder.id.asc())).all()
-    return [{
-        "id": row.id,
-        "title": row.title,
-        "remind_at": _dt_text(row.remind_at),
-        "status": row.status,
-        "created_at": _dt_text(row.created_at),
-    } for row in rows]
+    return [_reminder_response(row) for row in rows]
 
 
 @app.post("/api/reminders", status_code=201)
@@ -589,15 +637,22 @@ def create_reminder(payload: ReminderInput, user: CurrentUser, db: Session = Dep
     title = payload.title.strip()
     if not title:
         raise HTTPException(400, "Reminder title is required.")
-    remind_at = _normalize_reminder_datetime(payload.remind_at)
+    remind_at = _normalize_reminder_datetime(payload.remind_at, user.timezone_name)
     now = _now()
-    row = Reminder(title=title, remind_at=remind_at, status="pending", created_at=now, user_id=user.id)
+    row = Reminder(
+        title=title,
+        remind_at=remind_at,
+        timezone_name=user.timezone_name,
+        status="pending",
+        created_at=now,
+        user_id=user.id,
+    )
     db.add(row)
     db.flush()
     db.refresh(row)
     add_history(db, user.id, "reminder", f"Created reminder: {title}")
     db.commit()
-    return {"id": row.id, "title": title, "remind_at": _dt_text(row.remind_at), "status": "pending"}
+    return _reminder_response(row)
 
 
 @app.patch("/api/reminders/{reminder_id}")
@@ -615,13 +670,29 @@ def update_reminder(reminder_id: int, payload: ReminderUpdateInput, user: Curren
     if "remind_at" in payload.model_fields_set:
         if payload.remind_at is None or not payload.remind_at.strip():
             raise HTTPException(400, "Reminder time cannot be empty.")
-        row.remind_at = _normalize_reminder_datetime(payload.remind_at)
+        row.remind_at = _normalize_reminder_datetime(payload.remind_at, user.timezone_name)
+        row.timezone_name = user.timezone_name
+        row.delivery_status = "scheduled"
+        row.delivery_attempt_count = 0
+        row.next_attempt_at = None
+        row.delivery_claim_expires_at = None
+        row.delivered_at = None
+        row.last_delivery_error_category = None
         changed = True
+    elif "title" in payload.model_fields_set and row.delivery_status in {
+        "scheduled", "retrying", "not_configured", "failed"
+    }:
+        row.delivery_status = "scheduled"
+        row.delivery_attempt_count = 0
+        row.next_attempt_at = None
+        row.delivery_claim_expires_at = None
+        row.delivered_at = None
+        row.last_delivery_error_category = None
     if not changed:
         raise HTTPException(400, "Provide a title or reminder time.")
     add_history(db, user.id, "reminder", f"Updated reminder: {row.title}", f"Reminder ID {reminder_id}")
     db.commit()
-    return {"id": row.id, "title": row.title, "remind_at": _dt_text(row.remind_at), "status": row.status}
+    return _reminder_response(row)
 
 
 @app.post("/api/reminders/{reminder_id}/complete")
@@ -630,6 +701,10 @@ def complete_reminder(reminder_id: int, user: CurrentUser, db: Session = Depends
     if row is None:
         raise HTTPException(404, "Reminder not found.")
     row.status = "completed"
+    if row.delivery_status in {"scheduled", "retrying", "not_configured", "sending"}:
+        row.delivery_status = "cancelled"
+        row.next_attempt_at = None
+        row.delivery_claim_expires_at = None
     add_history(db, user.id, "reminder", "Completed a reminder", f"Reminder ID {reminder_id}")
     db.commit()
     return {"id": reminder_id, "status": "completed"}
@@ -773,8 +848,14 @@ def _internal_task_row(row: Task) -> dict[str, object]:
 
 
 @internal_router.get("/voice/session/verify")
-def internal_verify_voice_session(user_id: int = Depends(require_voice_scope)):
-    return {"verified": True, "user_id": user_id}
+def internal_verify_voice_session(
+    user_id: int = Depends(require_voice_scope),
+    db: Session = Depends(get_db),
+):
+    user = db.get(User, user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(401, "Valid voice session credentials are required.")
+    return {"verified": True, "user_id": user_id, "timezone_name": user.timezone_name}
 
 
 @internal_router.get("/tasks")
@@ -857,7 +938,7 @@ def internal_get_reminders(user_id: int = Depends(require_voice_scope), db: Sess
     if status != "all":
         statement = statement.where(Reminder.status == status)
     rows = db.scalars(statement.order_by(Reminder.remind_at.asc(), Reminder.id.asc())).all()
-    return [{"id": row.id, "title": row.title, "remind_at": _dt_text(row.remind_at), "status": row.status, "created_at": _dt_text(row.created_at)} for row in rows]
+    return [_reminder_response(row) for row in rows]
 
 
 @internal_router.post("/reminders", status_code=201)
@@ -865,13 +946,23 @@ def internal_create_reminder(payload: ReminderInput, user_id: int = Depends(requ
     title = payload.title.strip()
     if not title:
         raise HTTPException(400, "Reminder title is required.")
-    row = Reminder(title=title, remind_at=_normalize_reminder_datetime(payload.remind_at), status="pending", created_at=_now(), user_id=user_id)
+    user = db.get(User, user_id)
+    if user is None or not user.timezone_name:
+        raise HTTPException(400, "Set your timezone before scheduling a reminder.")
+    row = Reminder(
+        title=title,
+        remind_at=_normalize_reminder_datetime(payload.remind_at, user.timezone_name),
+        timezone_name=user.timezone_name,
+        status="pending",
+        created_at=_now(),
+        user_id=user_id,
+    )
     db.add(row)
     db.flush()
     db.refresh(row)
     add_history(db, user_id, "reminder", f"Created reminder: {title}")
     db.commit()
-    return {"id": row.id, "title": row.title, "remind_at": _dt_text(row.remind_at), "status": "pending"}
+    return _reminder_response(row)
 
 
 @internal_router.patch("/reminders/{reminder_id}")
@@ -887,12 +978,31 @@ def internal_update_reminder(reminder_id: int, payload: ReminderUpdateInput, use
     if "remind_at" in payload.model_fields_set:
         if payload.remind_at is None or not payload.remind_at.strip():
             raise HTTPException(400, "Reminder time cannot be empty.")
-        row.remind_at = _normalize_reminder_datetime(payload.remind_at)
+        user = db.get(User, user_id)
+        if user is None or not user.timezone_name:
+            raise HTTPException(400, "Set your timezone before scheduling a reminder.")
+        row.remind_at = _normalize_reminder_datetime(payload.remind_at, user.timezone_name)
+        row.timezone_name = user.timezone_name
+        row.delivery_status = "scheduled"
+        row.delivery_attempt_count = 0
+        row.next_attempt_at = None
+        row.delivery_claim_expires_at = None
+        row.delivered_at = None
+        row.last_delivery_error_category = None
+    elif "title" in payload.model_fields_set and row.delivery_status in {
+        "scheduled", "retrying", "not_configured", "failed"
+    }:
+        row.delivery_status = "scheduled"
+        row.delivery_attempt_count = 0
+        row.next_attempt_at = None
+        row.delivery_claim_expires_at = None
+        row.delivered_at = None
+        row.last_delivery_error_category = None
     if "title" not in payload.model_fields_set and "remind_at" not in payload.model_fields_set:
         raise HTTPException(400, "Provide a title or reminder time.")
     add_history(db, user_id, "reminder", f"Updated reminder: {row.title}", f"Reminder ID {reminder_id}")
     db.commit()
-    return {"id": row.id, "title": row.title, "remind_at": _dt_text(row.remind_at), "status": row.status}
+    return _reminder_response(row)
 
 
 @internal_router.post("/reminders/{reminder_id}/complete")
@@ -901,6 +1011,10 @@ def internal_complete_reminder(reminder_id: int, user_id: int = Depends(require_
     if row is None:
         raise HTTPException(404, "Reminder not found.")
     row.status = "completed"
+    if row.delivery_status in {"scheduled", "retrying", "not_configured", "sending"}:
+        row.delivery_status = "cancelled"
+        row.next_attempt_at = None
+        row.delivery_claim_expires_at = None
     add_history(db, user_id, "reminder", "Completed a reminder", f"Reminder ID {reminder_id}")
     db.commit()
     return {"id": reminder_id, "status": "completed"}
