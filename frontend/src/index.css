@@ -282,8 +282,22 @@ select option {
   font-size: 13.5px;
   font-weight: 500;
   letter-spacing: -0.005em;
-  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
+  animation: tab-slide-in 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    color 0.18s ease,
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
+
+.nav-item:nth-child(1) { animation-delay: 0.02s; }
+.nav-item:nth-child(2) { animation-delay: 0.05s; }
+.nav-item:nth-child(3) { animation-delay: 0.08s; }
+.nav-item:nth-child(4) { animation-delay: 0.11s; }
+.nav-item:nth-child(5) { animation-delay: 0.14s; }
+.nav-item:nth-child(6) { animation-delay: 0.17s; }
+.nav-item:nth-child(7) { animation-delay: 0.2s; }
 
 .nav-item::after {
   content: "0" counter(nav-idx);
@@ -293,26 +307,33 @@ select option {
   letter-spacing: 0.06em;
   color: var(--text-muted);
   opacity: 0.55;
-  transition: color 0.16s ease, opacity 0.16s ease;
+  transition: color 0.18s ease, opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.nav-item:hover {
+.nav-item:hover:not(.active) {
   color: var(--text-primary);
-  background: rgba(148, 179, 255, 0.06);
+  background: rgba(148, 179, 255, 0.07);
   border-color: var(--border-subtle);
+  transform: translateX(3px);
 }
 
 .nav-item:hover::after {
-  opacity: 0.9;
-  color: var(--text-secondary);
+  opacity: 0.95;
+  color: var(--cyan-bright);
+  transform: translateX(-2px);
+}
+
+.nav-item:active {
+  transform: scale(0.975);
 }
 
 .nav-item.active {
   color: #ecfeff;
   font-weight: 600;
   border-color: rgba(34, 211, 238, 0.24);
-  background: linear-gradient(90deg, rgba(34, 211, 238, 0.14) 0%, rgba(99, 102, 241, 0.09) 100%);
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.16) 0%, rgba(99, 102, 241, 0.09) 100%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 4px 16px rgba(2, 8, 23, 0.35);
+  animation: tab-activate 0.32s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .nav-item.active::before {
@@ -325,7 +346,9 @@ select option {
   background: linear-gradient(180deg, var(--cyan-bright), var(--indigo-bright));
   box-shadow: 0 0 12px rgba(34, 211, 238, 0.7);
   content: "";
+  transform-origin: center;
   transform: translateY(-50%);
+  animation: rail-enter 0.28s cubic-bezier(0.22, 1, 0.36, 1), rail-glow 2.4s ease-in-out 0.28s infinite alternate;
 }
 
 .nav-item.active::after {
@@ -340,17 +363,19 @@ select option {
   border-radius: 50%;
   background: currentColor;
   opacity: 0.45;
-  transition: opacity 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease, transform 0.16s ease;
+  transition: opacity 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .nav-item:hover .nav-dot {
-  opacity: 0.8;
+  opacity: 0.85;
+  transform: scale(1.18);
 }
 
 .nav-item.active .nav-dot {
   opacity: 1;
   background: var(--cyan-bright);
   box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.2), 0 0 10px rgba(34, 211, 238, 0.85);
+  animation: nav-dot-pulse 2.2s ease-out infinite;
 }
 
 .sidebar-account {
@@ -393,13 +418,24 @@ select option {
   text-align: left;
   font-size: 13px;
   font-weight: 600;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .logout-button:hover {
-  background: rgba(244, 63, 94, 0.16);
-  border-color: rgba(251, 113, 133, 0.42);
+  background: rgba(244, 63, 94, 0.18);
+  border-color: rgba(251, 113, 133, 0.48);
   color: #ffe4e6;
+  box-shadow: 0 0 18px rgba(244, 63, 94, 0.2);
+  transform: translateY(-1px);
+}
+
+.logout-button:active {
+  transform: scale(0.97);
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -462,9 +498,14 @@ main {
 }
 
 .avatar:hover {
-  transform: translateY(-1px);
+  transform: translateY(-1px) scale(1.05);
   border-color: var(--cyan-bright);
-  box-shadow: 0 0 0 4px rgba(34, 211, 238, 0.12), var(--shadow-glow-cyan);
+  box-shadow: 0 0 0 4px rgba(34, 211, 238, 0.14), var(--shadow-glow-cyan);
+  animation: avatar-halo 1.8s ease-in-out infinite;
+}
+
+.avatar:active {
+  transform: scale(0.95);
 }
 
 .notice {
@@ -499,6 +540,8 @@ main {
 
 .primary,
 .send {
+  position: relative;
+  overflow: hidden;
   border: 1px solid rgba(103, 232, 249, 0.32);
   border-radius: 10px;
   background: linear-gradient(135deg, #0891b2 0%, #4f46e5 100%);
@@ -508,19 +551,39 @@ main {
   font-weight: 600;
   letter-spacing: -0.005em;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 6px 20px rgba(8, 145, 178, 0.26);
-  transition: transform 0.15s ease, filter 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+  transition:
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.18s ease,
+    box-shadow 0.22s ease,
+    opacity 0.18s ease;
+}
+
+.primary::after,
+.send::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(112deg, transparent 22%, rgba(255, 255, 255, 0.28) 50%, transparent 78%);
+  transform: translateX(-130%) skewX(-18deg);
+  pointer-events: none;
+  content: "";
 }
 
 .primary:hover:not(:disabled),
 .send:hover:not(:disabled) {
-  transform: translateY(-1px);
+  transform: translateY(-2px) scale(1.015);
   filter: brightness(1.09);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 26px rgba(34, 211, 238, 0.3);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 10px 28px rgba(34, 211, 238, 0.34);
+}
+
+.primary:hover:not(:disabled)::after,
+.send:hover:not(:disabled)::after {
+  animation: btn-sheen 0.65s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .primary:active:not(:disabled),
 .send:active:not(:disabled) {
-  transform: translateY(0);
+  transform: translateY(0) scale(0.965);
+  transition-duration: 0.08s;
 }
 
 .primary:disabled,
@@ -537,13 +600,24 @@ main {
   padding: 8px 12px;
   font-size: 12.5px;
   font-weight: 600;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .danger:hover:not(:disabled) {
-  background: rgba(244, 63, 94, 0.18);
-  border-color: rgba(251, 113, 133, 0.48);
+  background: rgba(244, 63, 94, 0.2);
+  border-color: rgba(251, 113, 133, 0.52);
   color: #ffe4e6;
+  box-shadow: 0 0 18px rgba(244, 63, 94, 0.22);
+  transform: translateY(-1px);
+}
+
+.danger:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .muted {
@@ -629,6 +703,7 @@ main {
     inset 0 1px 0 rgba(255, 255, 255, 0.28),
     0 0 0 5px rgba(34, 211, 238, 0.1),
     0 10px 30px rgba(34, 211, 238, 0.26);
+  animation: cta-glow 3s ease-in-out infinite;
 }
 
 .welcome .primary::before {
@@ -733,12 +808,17 @@ main {
   font-family: var(--font-mono);
   font-size: 11.5px;
   letter-spacing: 0.04em;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .section-heading button:hover {
-  background: rgba(34, 211, 238, 0.1);
-  border-color: rgba(34, 211, 238, 0.25);
+  background: rgba(34, 211, 238, 0.11);
+  border-color: rgba(34, 211, 238, 0.28);
+  transform: translateY(-1px);
+}
+
+.section-heading button:active {
+  transform: scale(0.95);
 }
 
 .row {
@@ -934,14 +1014,24 @@ button.check:hover {
   border-radius: 10px;
   background: var(--bg-surface);
   color: var(--text-secondary);
-  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, transform 0.16s ease;
+  transition:
+    color 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .round-utility:hover {
   color: var(--cyan-bright);
   border-color: var(--border-hover);
   background: var(--bg-surface-hover);
+  box-shadow: 0 0 18px rgba(34, 211, 238, 0.16);
   transform: translateY(-1px);
+}
+
+.round-utility:active {
+  transform: scale(0.93);
 }
 
 .round-utility svg {
@@ -952,6 +1042,11 @@ button.check:hover {
   stroke-width: 1.8;
   stroke-linecap: round;
   stroke-linejoin: round;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.round-utility:hover svg {
+  transform: scale(1.12);
 }
 
 .assistant-layout {
@@ -1373,6 +1468,7 @@ button.check:hover {
 /* Tactile Voice Controls Console */
 .voice-controls {
   max-width: 100%;
+  isolation: isolate;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1386,6 +1482,8 @@ button.check:hover {
 }
 
 .round-control {
+  position: relative;
+  z-index: 2;
   width: 46px;
   height: 46px;
   display: grid;
@@ -1395,13 +1493,23 @@ button.check:hover {
   background: rgba(15, 24, 44, 0.9);
   color: var(--text-secondary);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 6px 18px rgba(0, 0, 0, 0.35);
-  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+  transition:
+    color 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.22s ease;
 }
 
 .round-control:hover:not(:disabled) {
   color: var(--text-primary);
   border-color: var(--border-hover);
-  transform: translateY(-1px);
+  transform: translateY(-2px) scale(1.06);
+}
+
+.round-control:active:not(:disabled) {
+  transform: scale(0.92);
+  transition-duration: 0.08s;
 }
 
 .round-control:disabled {
@@ -1417,6 +1525,11 @@ button.check:hover {
   stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.round-control:hover:not(:disabled) svg {
+  transform: scale(1.08);
 }
 
 .round-control.selected {
@@ -1424,6 +1537,7 @@ button.check:hover {
   border-color: rgba(34, 211, 238, 0.42);
   background: rgba(34, 211, 238, 0.12);
   box-shadow: 0 0 20px rgba(34, 211, 238, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  animation: control-breathe 3.2s ease-in-out infinite;
 }
 
 .hangup-control {
@@ -1436,7 +1550,11 @@ button.check:hover {
   color: #ffe4e6;
   border-color: rgba(251, 113, 133, 0.65);
   background: rgba(244, 63, 94, 0.26);
-  box-shadow: 0 0 22px rgba(244, 63, 94, 0.28);
+  box-shadow: 0 0 24px rgba(244, 63, 94, 0.34);
+}
+
+.hangup-control:hover:not(:disabled) svg {
+  transform: scale(1.08) rotate(-8deg);
 }
 
 .hangup-control svg {
@@ -1446,6 +1564,7 @@ button.check:hover {
 
 .call-button {
   position: relative;
+  z-index: 1;
   width: 66px;
   height: 66px;
   flex: none;
@@ -1461,20 +1580,46 @@ button.check:hover {
     inset 0 1px 0 rgba(255, 255, 255, 0.35),
     0 0 0 7px rgba(34, 211, 238, 0.11),
     0 12px 32px rgba(6, 182, 212, 0.36);
-  transition: transform 0.16s ease, filter 0.16s ease, box-shadow 0.25s ease, background 0.25s ease;
+  transition:
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.2s ease,
+    box-shadow 0.25s ease,
+    background 0.25s ease;
+}
+
+/* Outer animated acoustic rings / spinner arc for mic states */
+.call-button::before,
+.call-button::after {
+  position: absolute;
+  inset: -6px;
+  z-index: -1;
+  border-radius: 50%;
+  border: 1.5px solid transparent;
+  pointer-events: none;
+  content: "";
+}
+
+.call-button.idle::before {
+  border-color: rgba(34, 211, 238, 0.38);
+  animation: mic-halo-idle 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
 .call-button:hover:not(:disabled) {
-  transform: translateY(-2px) scale(1.03);
-  filter: brightness(1.09);
+  transform: translateY(-2px) scale(1.06);
+  filter: brightness(1.1);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.42),
-    0 0 0 9px rgba(34, 211, 238, 0.16),
-    0 14px 38px rgba(34, 211, 238, 0.45);
+    0 0 0 10px rgba(34, 211, 238, 0.18),
+    0 14px 40px rgba(34, 211, 238, 0.48);
+}
+
+.call-button:hover:not(:disabled) svg {
+  transform: scale(1.1);
 }
 
 .call-button:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: scale(0.93);
+  transition-duration: 0.08s;
 }
 
 .call-button.listening {
@@ -1489,6 +1634,20 @@ button.check:hover {
   animation: call-pulse 1.5s ease-out infinite;
 }
 
+.call-button.listening::before {
+  border-color: rgba(103, 232, 249, 0.72);
+  animation: mic-radar 1.55s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.call-button.listening::after {
+  border-color: rgba(34, 211, 238, 0.55);
+  animation: mic-radar 1.55s cubic-bezier(0.16, 1, 0.3, 1) 0.77s infinite;
+}
+
+.call-button.listening svg {
+  animation: mic-svg-live 0.95s ease-in-out infinite alternate;
+}
+
 .call-button.thinking {
   border-color: rgba(253, 230, 138, 0.72);
   background: linear-gradient(145deg, #f59e0b 0%, #6366f1 100%);
@@ -1496,7 +1655,24 @@ button.check:hover {
     inset 0 1px 0 rgba(255, 255, 255, 0.3),
     0 0 0 8px rgba(245, 158, 11, 0.15),
     0 0 28px rgba(245, 158, 11, 0.34);
-  opacity: 0.9;
+  opacity: 0.92;
+}
+
+.call-button.thinking::before {
+  inset: -7px;
+  border-width: 2px;
+  border-top-color: var(--amber-bright);
+  border-right-color: rgba(167, 139, 250, 0.75);
+  animation: orb-spin 1.05s linear infinite;
+}
+
+.call-button.thinking::after {
+  border-color: rgba(251, 191, 36, 0.35);
+  animation: mic-halo-idle 1.8s ease-out infinite;
+}
+
+.call-button.thinking svg {
+  animation: dot-blink 1.1s ease-in-out infinite;
 }
 
 .call-button.speaking {
@@ -1506,6 +1682,20 @@ button.check:hover {
     inset 0 1px 0 rgba(255, 255, 255, 0.35),
     0 0 0 9px rgba(139, 92, 246, 0.2),
     0 0 36px rgba(139, 92, 246, 0.48);
+}
+
+.call-button.speaking::before {
+  border-color: rgba(196, 181, 253, 0.8);
+  animation: mic-radar 1.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.call-button.speaking::after {
+  border-color: rgba(103, 232, 249, 0.65);
+  animation: mic-radar 1.1s cubic-bezier(0.16, 1, 0.3, 1) 0.55s infinite;
+}
+
+.call-button.speaking svg {
+  animation: mic-svg-speak 0.65s ease-in-out infinite alternate;
 }
 
 .call-button:disabled {
@@ -1520,6 +1710,7 @@ button.check:hover {
   stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .tap-hint {
@@ -1604,8 +1795,20 @@ button.check:hover {
   text-align: left;
   font-size: 13px;
   line-height: 1.35;
-  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease, transform 0.16s ease;
+  animation: prompt-in 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
+
+.try-saying button:nth-of-type(1) { animation-delay: 0.04s; }
+.try-saying button:nth-of-type(2) { animation-delay: 0.09s; }
+.try-saying button:nth-of-type(3) { animation-delay: 0.14s; }
+.try-saying button:nth-of-type(4) { animation-delay: 0.19s; }
+.try-saying button:nth-of-type(5) { animation-delay: 0.24s; }
 
 .try-saying button::after {
   position: absolute;
@@ -1615,21 +1818,34 @@ button.check:hover {
   font-family: var(--font-mono);
   font-size: 14px;
   opacity: 0;
-  transform: translate(-4px, -50%);
-  transition: opacity 0.16s ease, transform 0.16s ease;
+  transform: translate(-5px, -50%);
+  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
   content: "\203A";
 }
 
 .try-saying button:hover:not(:disabled) {
-  border-color: rgba(34, 211, 238, 0.36);
-  background: rgba(34, 211, 238, 0.08);
+  border-color: rgba(34, 211, 238, 0.38);
+  background: rgba(34, 211, 238, 0.09);
   color: var(--text-primary);
-  transform: translateX(2px);
+  box-shadow: 0 6px 20px rgba(2, 8, 23, 0.32), 0 0 18px rgba(34, 211, 238, 0.08);
+  transform: translateX(4px);
+}
+
+.try-saying button:hover:not(:disabled) .suggestion-icon {
+  border-color: rgba(103, 232, 249, 0.52);
+  background: rgba(34, 211, 238, 0.16);
+  box-shadow: 0 0 14px rgba(34, 211, 238, 0.25);
+  transform: scale(1.08);
 }
 
 .try-saying button:hover:not(:disabled)::after {
   opacity: 1;
   transform: translate(0, -50%);
+}
+
+.try-saying button:active:not(:disabled) {
+  transform: translateX(1px) scale(0.98);
+  transition-duration: 0.08s;
 }
 
 .try-saying button:disabled {
@@ -1649,6 +1865,7 @@ button.check:hover {
   color: var(--cyan-bright);
   font-size: 14px;
   font-weight: 700;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.2s ease;
 }
 
 /* Conversation Transcript & Tool-Call Stream */
@@ -1707,13 +1924,18 @@ button.check:hover {
   font-family: var(--font-mono);
   font-size: 11px;
   letter-spacing: 0.05em;
-  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+  transition: color 0.18s ease, border-color 0.18s ease, background-color 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .conversation-heading button:hover {
   color: var(--cyan-bright);
   border-color: var(--border-hover);
-  background: rgba(34, 211, 238, 0.09);
+  background: rgba(34, 211, 238, 0.1);
+  transform: translateY(-1px);
+}
+
+.conversation-heading button:active {
+  transform: scale(0.94);
 }
 
 .chat-area {
@@ -1864,12 +2086,23 @@ button.check:hover {
   padding: 10px 15px;
   font-size: 13px;
   font-weight: 600;
-  transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.2s ease,
+    opacity 0.15s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .inline-form button[type="submit"]:not(.primary):hover:not(:disabled) {
-  background: rgba(34, 211, 238, 0.2);
+  background: rgba(34, 211, 238, 0.22);
   border-color: var(--cyan-bright);
+  box-shadow: 0 0 18px rgba(34, 211, 238, 0.18);
+  transform: translateY(-1px);
+}
+
+.inline-form button[type="submit"]:not(.primary):active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .inline-form button[type="submit"]:not(.primary):disabled {
@@ -1903,13 +2136,24 @@ button.check:hover {
   padding: 7px 11px;
   font-size: 12.5px;
   font-weight: 500;
-  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+  transition:
+    color 0.18s ease,
+    border-color 0.18s ease,
+    background-color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .manager-row button:not(.check):not(.danger):hover {
   color: var(--cyan-bright);
   border-color: var(--border-hover);
-  background: rgba(34, 211, 238, 0.08);
+  background: rgba(34, 211, 238, 0.1);
+  box-shadow: 0 0 14px rgba(34, 211, 238, 0.14);
+  transform: translateY(-1px);
+}
+
+.manager-row button:not(.check):not(.danger):active {
+  transform: scale(0.95);
 }
 
 .manager-row small.auth-error {
@@ -1956,12 +2200,22 @@ button.check:hover {
   padding: 0 14px;
   font-size: 13px;
   font-weight: 600;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition:
+    background-color 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .search-row button:hover {
-  background: rgba(34, 211, 238, 0.2);
+  background: rgba(34, 211, 238, 0.22);
   border-color: var(--cyan-bright);
+  box-shadow: 0 0 16px rgba(34, 211, 238, 0.16);
+  transform: translateY(-1px);
+}
+
+.search-row button:active {
+  transform: scale(0.95);
 }
 
 .note-list-item {
@@ -2211,6 +2465,8 @@ button.check:hover {
 }
 
 .auth-tabs button {
+  position: relative;
+  overflow: hidden;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -2218,17 +2474,41 @@ button.check:hover {
   padding: 8px 12px;
   font-size: 13px;
   font-weight: 600;
-  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+  transition:
+    color 0.18s ease,
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.2s ease,
+    transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.auth-tabs button:hover {
+.auth-tabs button:hover:not(.active) {
   color: var(--text-primary);
+  background: rgba(148, 179, 255, 0.06);
+}
+
+.auth-tabs button:active {
+  transform: scale(0.96);
 }
 
 .auth-tabs button.active {
-  border-color: rgba(34, 211, 238, 0.3);
+  border-color: rgba(34, 211, 238, 0.32);
   background: rgba(34, 211, 238, 0.14);
   color: var(--cyan-bright);
+  box-shadow: 0 0 18px rgba(34, 211, 238, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  animation: tab-activate 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.auth-tabs button.active::after {
+  position: absolute;
+  left: 16%;
+  right: 16%;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: linear-gradient(90deg, transparent, var(--cyan-bright), var(--indigo-bright), transparent);
+  content: "";
+  animation: tab-underline-in 0.3s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .auth-form {
@@ -2262,13 +2542,19 @@ button.check:hover {
   color: var(--text-secondary);
   font-size: 12.5px;
   font-family: var(--font-mono);
-  transition: color 0.15s ease, background-color 0.15s ease;
+  transition: color 0.18s ease, background-color 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .auth-form > button[type="button"]:hover,
 .auth-card > button[type="button"]:hover {
   color: var(--cyan-bright);
-  background: rgba(34, 211, 238, 0.08);
+  background: rgba(34, 211, 238, 0.09);
+  transform: translateY(-1px);
+}
+
+.auth-form > button[type="button"]:active,
+.auth-card > button[type="button"]:active {
+  transform: scale(0.95);
 }
 
 .auth-card > button[type="button"] {
@@ -2426,6 +2712,166 @@ button.check:hover {
   }
 }
 
+@keyframes btn-sheen {
+  0% {
+    transform: translateX(-130%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(135%) skewX(-18deg);
+  }
+}
+
+@keyframes cta-glow {
+  0%, 100% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      0 0 0 5px rgba(34, 211, 238, 0.1),
+      0 10px 30px rgba(34, 211, 238, 0.26);
+  }
+  50% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.34),
+      0 0 0 9px rgba(34, 211, 238, 0.16),
+      0 12px 38px rgba(34, 211, 238, 0.38);
+  }
+}
+
+@keyframes avatar-halo {
+  0%, 100% {
+    box-shadow: 0 0 0 4px rgba(34, 211, 238, 0.14), 0 0 20px rgba(34, 211, 238, 0.22);
+  }
+  50% {
+    box-shadow: 0 0 0 7px rgba(34, 211, 238, 0.08), 0 0 30px rgba(34, 211, 238, 0.34);
+  }
+}
+
+@keyframes tab-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes tab-activate {
+  0% {
+    transform: scale(0.96);
+    filter: brightness(1.18);
+  }
+  100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+}
+
+@keyframes tab-underline-in {
+  from {
+    opacity: 0;
+    transform: scaleX(0.25);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+@keyframes rail-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-50%) scaleY(0.2);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(-50%) scaleY(1);
+  }
+}
+
+@keyframes rail-glow {
+  from {
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.55);
+  }
+  to {
+    box-shadow: 0 0 18px rgba(103, 232, 249, 0.95);
+  }
+}
+
+@keyframes nav-dot-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.65), 0 0 10px rgba(34, 211, 238, 0.85);
+  }
+  70% {
+    box-shadow: 0 0 0 7px transparent, 0 0 10px rgba(34, 211, 238, 0.85);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent, 0 0 10px rgba(34, 211, 238, 0.85);
+  }
+}
+
+@keyframes prompt-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes control-breathe {
+  0%, 100% {
+    box-shadow: 0 0 16px rgba(34, 211, 238, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  50% {
+    box-shadow: 0 0 26px rgba(34, 211, 238, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  }
+}
+
+@keyframes mic-halo-idle {
+  0% {
+    opacity: 0.7;
+    transform: scale(0.96);
+  }
+  75%, 100% {
+    opacity: 0;
+    transform: scale(1.32);
+  }
+}
+
+@keyframes mic-radar {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.98);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.48);
+  }
+}
+
+@keyframes mic-svg-live {
+  0% {
+    transform: scale(1);
+    filter: drop-shadow(0 0 4px rgba(255, 255, 255, 0.3));
+  }
+  100% {
+    transform: scale(1.13);
+    filter: drop-shadow(0 0 10px rgba(207, 250, 254, 0.95));
+  }
+}
+
+@keyframes mic-svg-speak {
+  0% {
+    transform: scale(0.96);
+  }
+  100% {
+    transform: scale(1.15);
+  }
+}
+
 /* ──────────────────────────────────────────────────────────────────────────
    Responsive Breakpoints (largest to smallest)
    ────────────────────────────────────────────────────────────────────────── */
@@ -2481,6 +2927,10 @@ button.check:hover {
     font-size: 0;
     padding: 12px;
     gap: 0;
+  }
+
+  .nav-item:hover:not(.active) {
+    transform: scale(1.06);
   }
 
   .nav-item.active::before {
